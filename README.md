@@ -2,6 +2,8 @@
 
 # S0ixStandby
 
+> **HP ProBook 4 G1i (Arrow Lake-H) branch, 0.10.61 HP 10d (upstream 0.10.11 + HP patches).** What this fork changes and why: [HP-PROBOOK.md](HP-PROBOOK.md).
+
 *(formerly TGLStandby, the working title)*
 
 Real sleep for macOS on Intel laptops whose ACPI S3 is broken or missing:
