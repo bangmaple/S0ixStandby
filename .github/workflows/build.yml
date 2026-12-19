@@ -130,6 +130,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
+      - name: Unit tests (host)
+        run: python3 tests/ec_replay.py
       - name: Build tools/pmtel.c
         run: |
           # Universal: Intel for the laptops, arm64 so the runner can run it.
