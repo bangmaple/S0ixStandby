@@ -203,6 +203,50 @@ enum : uint32_t {
 static const uint32_t kActionPriority = 0x8000;
 
 static const uint32_t kSleepTypeDeepIdle = 7;   // kIOPMSleepTypeDeepIdle
+
+// ---------------------------------------------------------------------------
+// kext-audit 05 (opt-in -s0ixidleoff): other CPUs "halt -> off" before the Deep Idle halt
+// ---------------------------------------------------------------------------
+// XNU's S3 path (acpi_sleep_kernel) moves every non-boot CPU from XCPM's halt to "off" with
+// pmCPUExitHaltToOff() before sleeping; the Deep Idle path (acpi_idle_kernel) does not ("slave processors
+// are expected already to have been offlined in the deepest C-state", true on real Macs). Here the boot
+// core reaches CC7 99 % but the package stays in PC0, i.e. another core is not deep. vikenzo196/S0ixSleep
+// (Raptor Lake) does the same loop before its Deep Idle wait (debug.s0ix.idle_off) and reports PC10 99.9 %
+// with all cores in C10. Wake is unchanged: IOCPUSleepKernel restarts the CPUs with processor_wake()
+// (INIT/SIPI) in both paths. pmCPUExitHaltToOff is not a KPI: it is found next to the exported
+// pmCPUControl (com.apple.kpi.unsupported) by its exact code bytes (rip-relative displacements masked),
+// unique match required, else the feature stays off.
+extern "C" int pmCPUControl(uint32_t cmd, void *datap);
+extern "C" unsigned int real_ncpus;
+extern "C" int cpu_number(void);
+typedef int (*ExitHaltToOffFn)(int cpu);
+static ExitHaltToOffFn gExitHaltToOff = nullptr;
+static const uint8_t kExitHaltToOffCode[] = {
+	0x55, 0x48, 0x89, 0xe5, 0x83, 0x3d, 0x75, 0x1b, 0xa1, 0x00, 0x00, 0x0f, 0x95, 0xc1, 0x48, 0x8b, 0x05, 0x63, 0x1b,
+	0xa1, 0x00, 0x48, 0x85, 0xc0, 0x0f, 0x95, 0xc2, 0x20, 0xca, 0x80, 0xfa, 0x01, 0x75, 0x2b, 0x48, 0x8b, 0x80, 0x98,
+	0x00, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x74, 0x1f, 0x48, 0x63, 0xcf, 0x48, 0x8d, 0x15, 0xf8, 0x9f, 0x88, 0x00, 0x48,
+	0x8b, 0x0c, 0xca, 0x48, 0x8d, 0xb9, 0x90, 0x15, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x48, 0x0f, 0x44, 0xf9, 0x5d, 0xff,
+	0xe0, 0x31, 0xc0, 0x5d, 0xc3,
+};
+static bool exitHaltMasked(uint32_t i)   // rip-relative disp32: pmInitDone, pmDispatch, cpu_data_ptr
+{
+	return (i >= 6 && i <= 9) || (i >= 17 && i <= 20) || (i >= 52 && i <= 55);
+}
+static uintptr_t findExitHaltToOff(int &matches)
+{
+	matches = 0;
+	uintptr_t found = 0;
+	const uint8_t *anchor = reinterpret_cast<const uint8_t *>(&pmCPUControl);
+	// xnu-12377.161.15 x86_64: 0xE0 bytes before pmCPUControl; scan +-1 KiB (same __text, always mapped)
+	for (intptr_t d = -0x400; d <= 0x400; d += 0x10) {   // functions are 16-byte aligned
+		const uint8_t *p = anchor + d;
+		bool ok = true;
+		for (uint32_t i = 0; i < sizeof(kExitHaltToOffCode) && ok; i++)
+			if (!exitHaltMasked(i) && p[i] != kExitHaltToOffCode[i]) ok = false;
+		if (ok) { matches++; found = reinterpret_cast<uintptr_t>(p); }
+	}
+	return matches == 1 ? found : 0;
+}
 static const uint16_t kPm1RtcEn = 1u << 10;      // PM1_EN.RTC_EN (ACPI fixed event)
 static const uint16_t kPm1PwrbtnEn = 1u << 8;    // PM1_EN.PWRBTN_EN / PM1_STS.PWRBTN_STS
 static const uint8_t  kCmosAie  = 1u << 5;       // RTC register B: alarm interrupt enable
@@ -302,7 +346,17 @@ static const CpuModel kModels[] = {
 	{ 0x97, kNewer }, { 0x9A, kNewer }, { 0xBE, kNewer },   // Alder Lake
 	{ 0xB7, kNewer }, { 0xBA, kNewer }, { 0xBF, kNewer },   // Raptor Lake
 	{ 0xAA, kNewer }, { 0xAC, kNewer },             // Meteor Lake
+	// HP sleep-audit (not upstream): Arrow Lake-H/U (0xC5) and -S (0xC6). Only the package MSRs this
+	// machine is known to have: PC10 0x632 is LPIT's own FFixedHW residency entry on the HP ProBook 4 G1i;
+	// PC2/PC6 are read by XCPM/IOReport here every boot. PC8/PC9 and core C7 are left out (unverified).
+	{ 0xC5, kPC2 | kPC6 | kPC10 }, { 0xC6, kPC2 | kPC6 | kPC10 },
 };
+static bool isArrowLake(uint32_t model) { return model == 0xC5 || model == 0xC6; }
+// HP patch 03: on Arrow Lake the P-cores (incl. the boot CPU) count MWAIT C10 (0x60) residency in core C7
+// (MSR 0x3FE), not C6: XCPM's deep_idle_last_stats says CC7 99 % with the Ice Lake spoof while 0x3FD stays 0.
+// Linux perf cstate lists CORE_C7_RES for ARL-H (adl_cstates); Apple pmtelemetry reads 0x3FE on every CPU here.
+// -s0ixnoarlcc7 = previous behaviour (CC7 shown as 0, MSR not read).
+static bool gArlCc7 = true;
 
 // MSR_PKG_CST_CONFIG_CONTROL (0xE2), Skylake+ client encoding of bits 3:0.
 static const uint32_t kMsrPkgCstConfig = 0xE2;
@@ -403,6 +457,7 @@ bool S0ixStandby::start(IOService *provider)
 	hdaCgMask = bootArg("-s0ixhdapm") ? 0x00FB09FFu : 0u;
 	ishPM = bootArg("-s0ixishpm");
 	solPM = !bootArg("-s0ixnosold3");   // on by default since 0.5.15
+	tcssD3 = bootArg("-s0ixtcssd3");    // HP patch 07, opt-in
 	lanS0ix = bootArg("-s0ixlans0ix");
 	lanSmbFirst = bootArg("-s0ixlansmbfirst");
 	lanUlp = bootArg("-s0ixlanulp");
@@ -415,6 +470,7 @@ bool S0ixStandby::start(IOService *provider)
 	l12Enabled = bootArg("-s0ixl12");
 	l12ClkPM = l12Enabled && bootArg("-s0ixclkpm");
 	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixltrignore", &m, sizeof(m))) ltrIgnoreMask = m; }
+	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixioeltrignore", &m, sizeof(m))) ioeLtrMask = m & 0xFFFFFFu; }   // IOE: 24 IPs (Linux ADL_NUM_IP_IGN_ALLOWED 23)
 	{ uint32_t d = 0; if (PE_parse_boot_argn("s0ixishdelay", &d, sizeof(d)) && d <= 3600) ishDelayS = d; }
 	if (!solPM) setProperty("SOL PCI PM", "off (-s0ixnosold3)");
 	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixhdacg", &m, sizeof(m))) hdaCgMask = m; }
@@ -476,7 +532,55 @@ bool S0ixStandby::start(IOService *provider)
 	                model == 0xBEu || model == 0xB7u || model == 0xBAu || model == 0xBFu);
 	setProperty("CPU model", (unsigned long long)model, 32);
 	setupBlockerReport(model);
+	if (isArrowLake(model))
+		setProperty("HP patches", "01 ARL C-state meter, 02 ARL two-PMC blocker report (S0ixArl.cpp, set up 30 s after start; -s0ixnoarl = off), 03 ARL boot-core CC7 + raw CPUID leaf 5 (-s0ixnoarlcc7 = off), 04 live report 60 s + timer leeway (-s0ixfasttimers = off), 05 Deep Idle other CPUs halt->off (opt-in -s0ixidleoff), 06 SSRAM 00:14.2 MSE for ARL requirement masks + IOE PMC (opt-in -s0ixssramen), 07+08 TCSS D3cold around the halt via SSDT-TCSSD3 PEPD.TCSO/TCSN (opt-in -s0ixtcssd3, direct IOM TD3C with -s0ixtcssiom), 09 IOE PMC LTR at halt + opt-in s0ixioeltrignore=N, 10b/10c early display-off at graphics-off / WillSleep via thread call (opt-in -s0ixdispoffearly) + SSDT-KBDLT probe (-s0ixkbdprobe)");
+	// kext-audit 04: the awake-only live report ran every 10 s forever; 60 s with 25 % leeway lets the
+	// kernel coalesce it with other wakeups. -s0ixfasttimers restores 10 s without leeway.
+	if (bootArg("-s0ixfasttimers")) { liveMs = 10000; timerLeeway = false; }
+	else { uint32_t ms = 0; if (PE_parse_boot_argn("s0ixlivems", &ms, sizeof(ms)) && ms >= 1000 && ms <= 600000) liveMs = ms; }
+	{
+		char lb[64];
+		snprintf(lb, sizeof(lb), "%u ms, leeway %s", liveMs, timerLeeway ? "25%" : "off");
+		setProperty("Live report period", lb);
+	}
+	idleOff = bootArg("-s0ixidleoff");
+	if (idleOff) {
+		int m = 0;
+		const uintptr_t a = findExitHaltToOff(m);
+		char ib[128];
+		if (a && real_ncpus > 1) {
+			gExitHaltToOff = reinterpret_cast<ExitHaltToOffFn>(a);
+			snprintf(ib, sizeof(ib), "armed: pmCPUExitHaltToOff found (pmCPUControl%+ld), %u CPUs", (long)((intptr_t)a - (intptr_t)&pmCPUControl), real_ncpus);
+		} else {
+			idleOff = false;
+			snprintf(ib, sizeof(ib), "off: pmCPUExitHaltToOff not found (%d matches) - kernel differs", m);
+		}
+		setProperty("Deep Idle CPUs off", ib);
+		LOG("-s0ixidleoff %s", ib);
+	} else {
+		setProperty("Deep Idle CPUs off", "off (opt-in boot-arg -s0ixidleoff)");
+	}
+	if (isArrowLake(model)) {
+		gArlCc7 = !bootArg("-s0ixnoarlcc7");
+		// Raw CPUID (the OpenCore Cpuid1Data spoof only changes what XNU stores, not the instruction):
+		// leaf 5 EDX nibble n = sub-states of MWAIT hint (n-1)<<4, i.e. which hints this CPU really accepts.
+		uint32_t a5, b5, c5, d5;
+		cpuid(5, a5, b5, c5, d5);
+		char hints[160]; int hn = snprintf(hints, sizeof(hints), "EDX 0x%08x, ECX 0x%x; hints:", d5, c5);
+		for (uint32_t n = 1; n < 8 && hn > 0 && hn < (int)sizeof(hints); n++)
+			for (uint32_t sub = 0; sub < ((d5 >> (4 * n)) & 0xF) && hn < (int)sizeof(hints) - 8; sub++)
+				hn += snprintf(hints + hn, sizeof(hints) - (size_t)hn, " 0x%02x", ((n - 1) << 4) | sub);
+		setProperty("ARL MWAIT leaf 5", hints);
+	}
 	setProperty("C-state meter", cstateMask != 0);
+	if (cstateMask && isArrowLake(model)) {
+		// HP sleep-audit: read every MSR the sleep path will read once now, at boot, so a CPU that lacks one
+		// faults here (boot the other OpenCore profile to recover) and never inside the Deep Idle halt.
+		uint64_t probe[2 + kCStateCount];
+		readHalt(probe);
+		setProperty("ARL C-state probe", gArlCc7 ? "ok: CC6, CC7, PC2, PC6, PC10 readable at boot (PC8/PC9 not read)"
+		                                           : "ok: CC6, PC2, PC6, PC10 readable at boot (CC7/PC8/PC9 not read: -s0ixnoarlcc7)");
+	}
 	if (cstateMask) {
 		// Package C-state limit: a value below C10 caps how deep the package
 		// can go in Deep Idle, whatever the devices do.
@@ -562,13 +666,13 @@ bool S0ixStandby::start(IOService *provider)
 	setupLtrIgnore();
 	setupTpm();
 	if (cstateMask || (pmcDump && counterPage) || gatingPtr || pm1EnPort || gpe0StsPort || traceByte ||
-	    (pciDump && ltrPageOk())) {
+	    (pciDump && ltrPageOk()) || isArrowLake(cpuModel)) {
 		// Boot-CPU snapshot right around the Deep Idle halt (MSR/MMIO reads only).
 		setProperty("IOPlatformQuiesceAction", (unsigned long long)kActionPriority, 32);
 		setProperty("IOPlatformActiveAction", (unsigned long long)kActionPriority, 32);
 	}
 
-	if (workLoop && gatingPtr) {
+	if (workLoop && (gatingPtr || isArrowLake(cpuModel))) {
 		liveTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::liveTimerFired);
 		if (liveTimer && workLoop->addEventSource(liveTimer) != kIOReturnSuccess)
 			OSSafeReleaseNULL(liveTimer);
@@ -630,6 +734,8 @@ void S0ixStandby::free()
 	OSSafeReleaseNULL(wifiDev);
 	OSSafeReleaseNULL(hdaDev);
 	OSSafeReleaseNULL(solDev);
+	tcssFree();
+	kbdFree();
 	ishReg = nullptr;
 	OSSafeReleaseNULL(ishMap);
 	OSSafeReleaseNULL(ishDev);
@@ -652,6 +758,7 @@ void S0ixStandby::free()
 	if (d3Lock) { IOLockFree(d3Lock); d3Lock = nullptr; }
 	counter = nullptr;
 	counterPage = nullptr;
+	arlFree();
 	OSSafeReleaseNULL(counterMap);
 	hpetReg = nullptr;
 	OSSafeReleaseNULL(hpetMap);
@@ -737,11 +844,23 @@ void S0ixStandby::runIf(Family family, uint32_t function)
 }
 
 // Order follows the specs (and Linux s2idle): display off, then entry.
-void S0ixStandby::dsmEntry()
+void S0ixStandby::dsmDisplayOff()
 {
 	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdDisplayOff);
 	else               runIf(kIntel, kFnDisplayOff);
 	runIf(kMicrosoft, kFnDisplayOff);
+}
+
+void S0ixStandby::dsmDisplayOn()
+{
+	runIf(kMicrosoft, kFnDisplayOn);
+	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdDisplayOn);
+	else               runIf(kIntel, kFnDisplayOn);
+}
+
+void S0ixStandby::dsmEntry()
+{
+	if (!kbdDispOff) dsmDisplayOff();   // HP patch 10: already done at kIOMessageSystemWillSleep with -s0ixdispoffearly
 
 	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdEntry);
 	else               runIf(kIntel, kFnEntry);
@@ -757,9 +876,8 @@ void S0ixStandby::dsmExit()
 	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdExit);
 	else               runIf(kIntel, kFnExit);
 
-	runIf(kMicrosoft, kFnDisplayOn);
-	if (dsmMask[kAMD]) runIf(kAMD, kFnAmdDisplayOn);
-	else               runIf(kIntel, kFnDisplayOn);
+	dsmDisplayOn();
+	kbdDispOff = false;   // HP patch 10
 }
 
 // ---------------------------------------------------------------------------
@@ -960,11 +1078,31 @@ OSArray *S0ixStandby::blockerNames(const uint8_t *b, char *line, size_t lineSize
 	return blockers;
 }
 
+// kext-audit 04: periodic timers with leeway (coalesced with other wakeups); -s0ixfasttimers = plain setTimeoutMS.
+void S0ixStandby::armTimer(IOTimerEventSource *t, uint32_t ms)
+{
+	if (!t) return;
+	if (!timerLeeway) { t->setTimeoutMS(ms); return; }
+	AbsoluteTime iv = 0, lw = 0;
+	nanoseconds_to_absolutetime((uint64_t)ms * 1000000ULL, &iv);
+	nanoseconds_to_absolutetime((uint64_t)(ms / 4) * 1000000ULL, &lw);
+	t->setTimeout(kIOTimeOptionsWithLeeway, iv, lw);
+}
+
 void S0ixStandby::liveTimerFired(OSObject *owner, IOTimerEventSource *sender)
 {
 	if (S0ixStandby *self = OSDynamicCast(S0ixStandby, owner)) {
+		if (isArrowLake(self->cpuModel)) {
+			// Once, on the work loop, 30 s after start (PCI nubs published); -s0ixnoarl turns it off.
+			if (!self->arlTried && ++self->arlTicks >= 3) {
+				if (bootArg("-s0ixnoarl")) { self->arlTried = true; self->setProperty("ARL PMC", "off (-s0ixnoarl)"); }
+				else self->arlSetup();
+			}
+			self->arlPublishLive();
+		}
 		self->publishLiveBlockers();
-		sender->setTimeoutMS(10000);
+		// first 30 s (ARL PMC setup) keep the 10 s cadence, then the report period
+		self->armTimer(sender, (isArrowLake(self->cpuModel) && !self->arlTried) ? 10000 : self->liveMs);
 	}
 }
 
@@ -1889,7 +2027,7 @@ void S0ixStandby::solWake()
 void S0ixStandby::readHalt(uint64_t *out)
 {
 	out[0] = rdmsr(kMsrCoreC6);
-	out[1] = rdmsr(kMsrCoreC7);
+	out[1] = (isArrowLake(cpuModel) && !gArlCc7) ? 0 : rdmsr(kMsrCoreC7);   // HP patch 03: CC7 on ARL unless -s0ixnoarlcc7
 	readCStates(out + 2);
 }
 
@@ -1908,6 +2046,19 @@ IOReturn S0ixStandby::callPlatformFunction(const OSSymbol *functionName, bool wa
 		// Interrupts are disabled in these two: MSR reads only, no locks/logging.
 		if (functionName->isEqualTo("IOPlatformQuiesceAction")) {
 			trace(kTraceQuiesce);
+			// kext-audit 05: before any capture, so the halt snapshot sees the other cores off
+			if (idleOff && gExitHaltToOff && lastSleepType == kSleepTypeDeepIdle) {
+				const int me = cpu_number();
+				const unsigned n = real_ncpus;
+				idleOffLast = 0; idleOffRc = 0;
+				for (unsigned c = 0; c < n && c < 64; c++) {
+					if ((int)c == me) continue;
+					const int rc = gExitHaltToOff((int)c);
+					if (rc) { idleOffRc = 0x80000000u | (c << 16) | ((uint32_t)rc & 0xFFFF); break; }
+					idleOffLast++;
+				}
+				idleOffSleeps++;
+			}
 			if (rtcBlocked) outw(pm1EnPort, (uint16_t)(inw(pm1EnPort) & ~kPm1RtcEn));
 			if (pm1EnPort) {
 				pm1EnAtHalt = inw(pm1EnPort);
@@ -1939,6 +2090,8 @@ IOReturn S0ixStandby::callPlatformFunction(const OSSymbol *functionName, bool wa
 				gatingValid = true;
 			}
 			ltrCaptureHalt();
+			if (arlOn) { arlCapture(arlHalt, false); arlHaltValid = true; }
+			if (arlOn && pciDump) ioeLtrCaptureHalt();
 			if (pciDump) sataHalt();
 			return kIOReturnSuccess;
 		}
@@ -1964,6 +2117,7 @@ IOReturn S0ixStandby::callPlatformFunction(const OSSymbol *functionName, bool wa
 				}
 				wakeInfoValid = true;
 			}
+			if (arlOn && arlHaltValid) { arlCapture(arlLatched, true); arlLatchValid = true; }
 			if (pmcDump && counterPage && pmcHaltValid) {
 				for (uint32_t i = 0; i < 1024; i++) pmcAtActive[i] = counterPage[i];
 				pmcActiveValid = true;
@@ -2568,12 +2722,14 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
 		if (self->hdaCgMask) self->setupHdaPM();
 		if (self->ishPM) self->setupIshPM();
 		if (self->solPM) self->setupSolPM();
+		if (self->tcssD3) self->setupTcssD3();
+		self->setupKbd();   // HP patch 10b (no-op without -s0ixkbdprobe / -s0ixdispoffearly)
 		if (self->lanPM) self->setupLanPM();
 		if (self->lpssPM) self->setupLpssPM();
 		if (self->pciDump || self->l12Enabled) self->setupPciDump();
 		if (self->sataSlumber && !self->pciDump && !self->l12Enabled) self->setupSata();
 		self->publishLog();
-		sender->setTimeoutMS(60000);
+		self->armTimer(sender, 60000);
 	}
 }
 
@@ -2589,6 +2745,8 @@ void S0ixStandby::onSleep()
 	readCounter(counterAtSleep);
 	timeAtSleep = mach_absolute_time();
 	if (cstateMask) { readCStates(csAtSleep); tscAtSleep = rdtsc(); e2AtSleep = rdmsr(kMsrPkgCstConfig); }
+	arlHaltValid = arlLatchValid = false;
+	if (arlOn) arlReadRes(arlResSleep);
 
 	if (lastSleepType == kSleepTypeDeepIdle)
 		d3Enter();
@@ -2603,9 +2761,11 @@ void S0ixStandby::onSleep()
 	if (lastSleepType == kSleepTypeDeepIdle) hdaSleep();
 	if (lastSleepType == kSleepTypeDeepIdle) ishSleep(); else ishSleepValid = false;
 	if (lastSleepType == kSleepTypeDeepIdle) solSleep();
+	if (lastSleepType == kSleepTypeDeepIdle) tcssSleep();
 	if (lastSleepType == kSleepTypeDeepIdle) lanSleep(); else lanSleepValid = false;
 	if (lastSleepType == kSleepTypeDeepIdle) lpssSleep(); else lpssSleepValid = false;
 	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
+	if (lastSleepType == kSleepTypeDeepIdle) ioeLtrSleep();
 	if (lastSleepType == kSleepTypeDeepIdle && l12Enabled) l12Apply(); else l12Ran = false;
 	if (pciDump) pciSleep();
 	if (lastSleepType == kSleepTypeDeepIdle) sataSlumberSleep();
@@ -2621,6 +2781,7 @@ void S0ixStandby::onSleep()
 	}
 
 	if (lastSleepType == kSleepTypeDeepIdle && hpetFixEnabled && hpetReg) hpetClearMatches(nullptr, true);
+	kbdSleep(false);   // HP patch 10b: finish/cancel the early display-off thread call before dsmEntry reads kbdDispOff
 	entered = false;
 	if (dsmEnabled && lastSleepType == kSleepTypeDeepIdle &&
 	    (dsmMask[kIntel] || dsmMask[kMicrosoft] || dsmMask[kAMD])) {
@@ -2628,6 +2789,7 @@ void S0ixStandby::onSleep()
 		trace(kTraceDsmEntry);
 		entered = true;
 	}
+	kbdSleep(true);   // HP patch 10b: probe readout after the display-off _DSM
 	// Last step: nothing after us may touch PM1_EN before the halt.
 	rtcBlocked = false;
 	if (acNoRtc && pm1EnPort && onAC && lastSleepType == kSleepTypeDeepIdle) {
@@ -2662,6 +2824,7 @@ void S0ixStandby::onWake()
 		rtcBlockCount++;
 	}
 	ltrIgnoreWake();
+	ioeLtrWake();
 	if (l12Enabled) l12Restore();
 	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
 	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
@@ -2675,6 +2838,8 @@ void S0ixStandby::onWake()
 		dsmExit();
 		entered = false;
 	}
+	kbdWake();    // HP patch 10b: after display on; probe readout, state reset
+	tcssWake();   // HP patch 07: after the _DSM exit, before any driver wakes (Linux: resume_noirq _PR0 on)
 	if (lpmSleepValid && counterPage) {
 		lpmRes0Wake = counterPage[(0x1C80u - 0x1000u) / 4u];
 		lpmRes3Wake = counterPage[(0x1C8Cu - 0x1000u) / 4u];
@@ -2697,6 +2862,19 @@ void S0ixStandby::onWake()
 	timeAtWake = mach_absolute_time();
 	if (cstateMask) { readCStates(csAtWake); tscAtWake = rdtsc(); }
 	sleepCount++;
+	if (arlOn) {
+		arlReadRes(arlResWake);
+		arlSnap.sleepCount = sleepCount;
+		arlSnap.haltValid = arlHaltValid;
+		arlSnap.latchValid = arlLatchValid;
+		for (uint32_t i = 0; i < kArlPmcs; i++) {
+			arlSnap.halt[i] = arlHalt[i];
+			arlSnap.latched[i] = arlLatched[i];
+			for (uint32_t m = 0; m < 8; m++) { arlSnap.resSleep[i][m] = arlResSleep[i][m]; arlSnap.resWake[i][m] = arlResWake[i][m]; }
+		}
+		arlSnap.valid = true;
+		arlHaltValid = arlLatchValid = false;
+	}
 
 	// Snapshot this cycle for publish() (plain copies, no registry access).
 	snap.sleepCount = sleepCount;
@@ -2771,6 +2949,7 @@ void S0ixStandby::publish()
 {
 	if (!pendingPublish) return;
 	pendingPublish = false;
+	kbdPublish();   // HP patch 10
 	trace(kTraceDone);
 	if (traceByte) {
 		char t[48];
@@ -2778,6 +2957,12 @@ void S0ixStandby::publish()
 		setProperty("Sleep trace now", t);
 	}
 	if (d3Unbound) scanUnbound();
+	if (idleOff) {
+		char ib[128];
+		snprintf(ib, sizeof(ib), "last sleep: %u CPUs moved to off, rc 0x%x; %u Deep Idle sleeps with it",
+		         idleOffLast, idleOffRc, idleOffSleeps);
+		setProperty("Deep Idle CPUs off last sleep", ib);
+	}
 
 	uint64_t ticks = 0, residencyUs = 0;
 	if (counter) {
@@ -2866,6 +3051,7 @@ void S0ixStandby::publish()
 		publishPci("PCIe link PM (awake)", false);
 	}
 	publishLtr();
+	ioeLtrPublish();
 	if (pciDump) publishSata();
 	if (l12Enabled && l12Ran) {
 		char lb[192];
@@ -2933,4 +3119,5 @@ void S0ixStandby::publish()
 
 	LOG("wake #%u: sleep type %u, SLP_S0 residency %llu us (%llu ticks)",
 	    snap.sleepCount, snap.sleepType, residencyUs, ticks);
+	arlPublishSleep();
 }

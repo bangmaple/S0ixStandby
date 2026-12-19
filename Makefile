@@ -42,14 +42,14 @@ LDFLAGS    := $(ARCH) -mkernel -nostdlib -Xlinker -kext -Xlinker -export_dynamic
               $(SDK)/Library/x86_64/libkmod.a $(KMODCXX) $(CCKEXT)
 
 OBJ        := $(BUILD)/$(CONFIG)/obj
-SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp
+SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp $(KEXT)/S0ixArl.cpp $(KEXT)/S0ixTcss.cpp $(KEXT)/S0ixKbd.cpp
 SRCS_C     := $(KEXT)/kmod_info.c
 OBJS       := $(SRCS_CPP:$(KEXT)/%.cpp=$(OBJ)/%.o) $(SRCS_C:$(KEXT)/%.c=$(OBJ)/%.o)
 
 .PHONY: all clean dist
 all: $(OUT)
 
-$(OBJ)/%.o: $(KEXT)/%.cpp $(KEXT)/$(KEXT).hpp | $(OBJ)
+$(OBJ)/%.o: $(KEXT)/%.cpp $(KEXT)/$(KEXT).hpp $(KEXT)/S0ixArlTables.h | $(OBJ)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(OBJ)/%.o: $(KEXT)/%.c | $(OBJ)
 	$(CC) $(CFLAGS) -c $< -o $@
