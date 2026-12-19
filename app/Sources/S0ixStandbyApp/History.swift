@@ -62,7 +62,27 @@ enum PmsetLog {
         var sleeps: [SleepRecord] = []
     }
 
+    // kext-audit: pmset's log only changes on power events, and reading it costs ~3 s CPU in pmset plus the
+    // parse. The result is reused until a sleep/wake (invalidate()) or 15 min have passed.
+    // `defaults write <app bundle id> legacyRefresh -bool YES` = old behaviour (re-read on every refresh).
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cached: (Result, Date)?
+    static var legacy: Bool { UserDefaults.standard.bool(forKey: "legacyRefresh") }
+    static func invalidate() { cacheLock.lock(); cached = nil; cacheLock.unlock() }
+
     static func read(days: Double = 14) -> Result {
+        if !legacy {
+            cacheLock.lock()
+            let c = cached
+            cacheLock.unlock()
+            if let (r, t) = c, Date().timeIntervalSince(t) < 900 { return r }
+        }
+        let r = readNow(days: days)
+        cacheLock.lock(); cached = (r, Date()); cacheLock.unlock()
+        return r
+    }
+
+    private static func readNow(days: Double) -> Result {
         let out = Shell.run("/usr/bin/pmset", ["-g", "log"], timeout: 30)
         guard out.status == 0 else { return Result() }
         let f = DateFormatter()
@@ -75,7 +95,10 @@ enum PmsetLog {
         var current: SleepRecord?
         var dark = 0
 
+        let lg = legacy
         for raw in out.output.split(separator: "\n") {
+            // every line used below has "Sleep" or "Wake" in it: skip the rest before the regex
+            if !lg && !(raw.contains("Sleep") || raw.contains("Wake")) { continue }
             let line = String(raw)
             guard line.count > 26,
                   let m = Shell.match(#"^([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} [+-][0-9]{4})\s+(\S+)\s+(.*)$"#, in: line),

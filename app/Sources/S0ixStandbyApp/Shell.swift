@@ -47,8 +47,19 @@ enum Shell {
     }
 
     /// First regex match's capture groups (group 0 = whole match).
+    // kext-audit: compiled patterns are cached (PmsetLog compiled one per line of a ~76k-line log every refresh).
+    private static let reLock = NSLock()
+    nonisolated(unsafe) private static var reCache: [String: NSRegularExpression] = [:]
+    static func regex(_ pattern: String) -> NSRegularExpression? {
+        reLock.lock(); defer { reLock.unlock() }
+        if let r = reCache[pattern] { return r }
+        guard let r = try? NSRegularExpression(pattern: pattern) else { return nil }
+        reCache[pattern] = r
+        return r
+    }
+
     static func match(_ pattern: String, in text: String) -> [String]? {
-        guard let re = try? NSRegularExpression(pattern: pattern),
+        guard let re = regex(pattern),
               let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
         return (0..<m.numberOfRanges).map { i in
             guard let r = Range(m.range(at: i), in: text) else { return "" }
