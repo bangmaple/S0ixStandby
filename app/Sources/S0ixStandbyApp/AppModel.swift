@@ -62,11 +62,13 @@ final class AppModel: ObservableObject {
             let b = Battery.read()
             let p = PendingSleep(start: Date(), totalResidencyUs: k.number("Total residency us"),
                                  battery: b?.percent, onAC: b?.onAC ?? true)
+            PmsetLog.invalidate()
             historyLog.info("willSleep: residency \(p.totalResidencyUs ?? -1) us, battery \(p.battery ?? -1) %")
             Task { @MainActor in self?.sleepStarting(p) }
         }
         center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             let woke = Date()
+            PmsetLog.invalidate()
             historyLog.info("didWake")
             Task { @MainActor in
                 self?.lastWake = woke
@@ -88,9 +90,12 @@ final class AppModel: ObservableObject {
                 Task { @MainActor in self?.recordSleep(woke: woke) }
             }
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
+        // kext-audit: 5 min (was 2 min) with 20 % tolerance so the wakeup coalesces; legacyRefresh = old 2 min
+        let t = Timer.scheduledTimer(withTimeInterval: PmsetLog.legacy ? 120 : 300, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        if !PmsetLog.legacy { t.tolerance = 60 }
+        timer = t
         refresh()
     }
 
