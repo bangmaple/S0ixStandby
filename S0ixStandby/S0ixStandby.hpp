@@ -130,6 +130,13 @@ private:
 	void publishLiveBlockers();
 	OSArray *blockerNames(const uint8_t *gatingBytesPtr, char *line, size_t lineSize);
 	IOTimerEventSource *liveTimer {nullptr};
+	// kext-audit 04: live report period (ms) and timer leeway (-s0ixfasttimers = old 10 s, no leeway)
+	uint32_t liveMs {60000};
+	bool timerLeeway {true};
+	// kext-audit 05: -s0ixidleoff (other CPUs halt -> off at the Deep Idle quiesce action)
+	bool idleOff {false};
+	uint32_t idleOffLast {0}, idleOffRc {0}, idleOffSleeps {0};
+	void armTimer(IOTimerEventSource *t, uint32_t ms);
 	static void liveTimerFired(OSObject *owner, IOTimerEventSource *sender);
 	void d3Enter();
 
@@ -153,6 +160,28 @@ private:
 	void runIf(Family family, uint32_t function);
 	void dsmEntry();
 	void dsmExit();
+	void dsmDisplayOff();
+	void dsmDisplayOn();
+	// HP patch 10/10b (S0ixKbd.cpp): early display-off at kIOMessageSystemWillSleep, SSDT-KBDLT probe PEPD.KBLQ.
+	// 10b: the interest callback only flips kbdState and queues kbdCall; every ACPI evaluation runs in the thread call
+	// (or in the sleep/wake action). The interest is registered from a thread call 90 s after start, not from a timer.
+	bool kbdProbe {false}, kbdEarly {false}, kbdSearched {false}, kbdHave {false};
+	volatile bool kbdDispOff {false};       // display-off _DSMs ran early for this sleep, display-on still due
+	volatile SInt32 kbdState {0};           // 0 idle, 1 off queued, 2 off running, 3 off done, 4 undo queued
+	volatile bool kbdUndo {false};           // 10c: graphics came back while the display-off was running
+	UInt32 kbdQBefore {0xFFFFFFFF}, kbdQAfterOff {0xFFFFFFFF}, kbdQWake {0xFFFFFFFF};
+	uint32_t kbdEarlyCount {0}, kbdAbortCount {0};
+	IONotifier *kbdNotifier {nullptr};
+	thread_call_t kbdCall {nullptr}, kbdRegCall {nullptr};
+	void setupKbd();
+	void kbdSleep(bool after);
+	void kbdWake();
+	void kbdPublish();
+	void kbdFree();
+	static void kbdWork(thread_call_param_t self, thread_call_param_t);
+	static void kbdRegister(thread_call_param_t self, thread_call_param_t);
+	static IOReturn kbdPowerHandler(void *target, void *refCon, UInt32 messageType, IOService *provider,
+	                                void *messageArgument, vm_size_t argSize);
 
 	bool setupMeter();
 
@@ -281,6 +310,16 @@ private:
 	// to D3hot for the Deep Idle halt and back to D0 at wake. macOS's
 	// Apple16X50Serial keeps it in D0, which keeps CSME from power gating and
 	// SLP_S0 at 0 on vPro machines (#13).
+	// HP patch 07 -s0ixtcssd3: TCSS D3cold (ACPI \_SB.PC00.D3C off) for the Deep Idle halt (S0ixTcss.cpp).
+	bool tcssD3 {false}, tcssIom {false}, tcssSearched {false}, tcssOff {false};   // patch 08: SSDT-TCSSD3 helpers on PEPD
+	IOPCIDevice *tcssXhci {nullptr};
+	UInt8 tcssPmCap {0};
+	uint32_t tcssCount {0};
+	char tcssLast[160] {};
+	void setupTcssD3();
+	void tcssSleep();
+	void tcssWake();
+	void tcssFree();
 	bool solPM {false}, solSearched {false};
 	IOPCIDevice *solDev {nullptr};
 	UInt8 solPmCap {0};
@@ -410,6 +449,16 @@ private:
 	uint32_t ltrIgnoreMask {0}, ltrIgnoreSaved {0}, ltrIgnoreHalt {0};
 	bool ltrIgnoreSet {false}, ltrIgnoreDone {false};
 	IOMemoryMap *ltrWMap {nullptr};
+	// HP patch 09: IOE PMC LTR (read at the halt with -s0ixpcidump) and opt-in s0ixioeltrignore=N (IOE LTR_IGNORE |= N for the halt)
+	uint32_t ioeLtrAtHalt[(0x1C10 - 0x1B00) / 4] {};
+	bool ioeLtrHaltValid {false}, ioeLtrSet {false};
+	uint32_t ioeLtrMask {0}, ioeLtrSaved {0}, ioeLtrHalt {0}, ioeLtrSleeps {0};
+	IOMemoryMap *ioeLtrWMap {nullptr};
+	void ioeLtrSetup();
+	void ioeLtrSleep();
+	void ioeLtrWake();
+	void ioeLtrCaptureHalt();
+	void ioeLtrPublish();
 	bool ltrPageOk() const;
 	void ltrCaptureHalt();
 	// -s0ixpcidump: read-only AHCI link state (S0ixSata.cpp, #30)
@@ -510,6 +559,47 @@ private:
 	uint8_t battState {0xFF};
 	void battCheck();
 	static void battTimerFired(OSObject *owner, IOTimerEventSource *sender);
+
+	// HP sleep plan (not upstream): Arrow Lake-H / Meteor Lake two-PMC blocker report (S0ixArl.cpp).
+public:
+	enum { kArlMaps = 14, kArlPmcs = 2 };
+private:
+	struct ArlPmc {
+		bool present {false}, reqValid {false};
+		uint64_t pwrm {0};
+		uint16_t devid {0};
+		IOMemoryMap *map {nullptr};             // owned (IOE); the SoC page is counterPage
+		volatile uint32_t *page {nullptr};      // PWRM + 0x1000
+		uint32_t pmCfg {0}, lpmEn {0}, lpmPri {0}, latchEn {0};
+		uint8_t modes[8] {}, nModes {0};        // enabled LPM modes, Linux order
+		uint32_t req[8][kArlMaps] {};           // requirement masks per enabled mode
+	};
+	struct ArlRegs { bool valid; uint32_t sts[kArlMaps]; uint32_t ppfear[3]; };
+	ArlPmc arl[kArlPmcs] {};
+	bool arlOn {false}, arlTried {false};
+	uint8_t arlTicks {0};
+	ArlRegs arlHalt[kArlPmcs] {}, arlLatched[kArlPmcs] {};
+	bool arlHaltValid {false}, arlLatchValid {false};
+	uint32_t arlResSleep[kArlPmcs][8] {}, arlResWake[kArlPmcs][8] {};
+	struct {
+		bool valid, haltValid, latchValid;
+		uint32_t sleepCount;
+		ArlRegs halt[kArlPmcs], latched[kArlPmcs];
+		uint32_t resSleep[kArlPmcs][8], resWake[kArlPmcs][8];
+	} arlSnap {};
+	static IOMemoryMap *arlMapPhys(uint64_t phys, uint32_t len);
+	void arlModes(ArlPmc &p);
+	void arlReadReq(ArlPmc &p, IOMemoryMap *ssramHdr, uint64_t ssramPhys, uint32_t guid, char *why, size_t whyLen);
+	void arlSetup();
+	void arlCapture(ArlRegs *out, bool latched);
+	void arlReadRes(uint32_t res[kArlPmcs][8]);
+	void arlBlockers(uint32_t pmc, const ArlRegs &r, OSArray *out);
+	void arlKeys(const ArlRegs *r, char *out, size_t cap);
+	void arlPpfearOn(const ArlRegs *r, char *out, size_t cap);
+	void arlRaw(const ArlRegs &r, uint32_t pmc, char *out, size_t cap);
+	void arlPublishLive();
+	void arlPublishSleep();
+	void arlFree();
 
 	void onSleep();
 	void onWake();

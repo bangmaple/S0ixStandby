@@ -547,6 +547,97 @@
 						<string>TBTLSX</string>
 					</array>
 				</dict>
+				<key>cpu-c5</key>
+				<dict>
+					<key>Name</key>
+					<string>Arrow Lake-H SoC-M PMC PPFEAR (Meteor Lake SoC-M map, Linux mtl_socm_pfear_map; HP sleep plan)</string>
+					<key>Gating offset from SLP_S0 counter</key>
+					<integer>1108</integer>
+					<key>Gating bytes</key>
+					<integer>8</integer>
+					<key>IP names</key>
+					<array>
+						<string>PMC</string>
+						<string>OPI</string>
+						<string>SPI</string>
+						<string>XHCI</string>
+						<string>SPA</string>
+						<string>SPB</string>
+						<string>SPC</string>
+						<string>GBE</string>
+						<string>SATA</string>
+						<string>DSP0</string>
+						<string>DSP1</string>
+						<string>DSP2</string>
+						<string>DSP3</string>
+						<string>SPD</string>
+						<string>LPSS</string>
+						<string>LPC</string>
+						<string>SMB</string>
+						<string>ISH</string>
+						<string>P2SB</string>
+						<string>NPK_VNN</string>
+						<string>SDX</string>
+						<string>SPE</string>
+						<string>FUSE</string>
+						<string>SBR8</string>
+						<string>RSVD24</string>
+						<string>OTG</string>
+						<string>EXI</string>
+						<string>CSE</string>
+						<string>CSME_KVM</string>
+						<string>CSME_PMT</string>
+						<string>CSME_CLINK</string>
+						<string>CSME_PTIO</string>
+						<string>CSME_USBR</string>
+						<string>CSME_SUSRAM</string>
+						<string>CSME_SMT1</string>
+						<string>RSVD35</string>
+						<string>CSME_SMS2</string>
+						<string>CSME_SMS</string>
+						<string>CSME_RTC</string>
+						<string>CSME_PSF</string>
+						<string>SBR0</string>
+						<string>SBR1</string>
+						<string>SBR2</string>
+						<string>SBR3</string>
+						<string>SBR4</string>
+						<string>SBR5</string>
+						<string>RSVD46</string>
+						<string>PSF1</string>
+						<string>PSF2</string>
+						<string>PSF3</string>
+						<string>PSF4</string>
+						<string>CNVI</string>
+						<string>UFSX2</string>
+						<string>EMMC</string>
+						<string>SPF</string>
+						<string>SBR6</string>
+						<string>SBR7</string>
+						<string>NPK_AON</string>
+						<string>HDA4</string>
+						<string>HDA5</string>
+						<string>HDA6</string>
+						<string>PSF6</string>
+						<string>RSVD62</string>
+						<string>RSVD63</string>
+					</array>
+					<key>Non-blocking IPs</key>
+					<array>
+						<string>RSVD24</string>
+						<string>RSVD35</string>
+						<string>RSVD46</string>
+						<string>RSVD62</string>
+						<string>RSVD63</string>
+						<string>FUSE</string>
+						<string>P2SB</string>
+						<string>SPI</string>
+						<string>LPC</string>
+						<string>SMB</string>
+						<string>NPK_VNN</string>
+						<string>EXI</string>
+					</array>
+				</dict>
 			</dict>
 		</dict>
 	</dict>
