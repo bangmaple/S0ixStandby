@@ -2158,6 +2158,9 @@ IOReturn S0ixStandby::callPlatformFunction(const OSSymbol *functionName, bool wa
 				for (uint32_t i = 0; i < 1024; i++) pmcAtActive[i] = counterPage[i];
 				pmcActiveValid = true;
 			}
+			// HP patch 12: last here, after the wake snapshots and any return to
+			// the halt (-s0ixecfilter), and before IOPCIFamily restores the ports.
+			if (l12Enabled && l12Ran) l12Restore(true);
 			return kIOReturnSuccess;
 		}
 	}
@@ -2887,7 +2890,7 @@ void S0ixStandby::onWake()
 	}
 	ltrIgnoreWake();
 	ioeLtrWake();
-	if (l12Enabled) l12Restore();
+	if (l12Enabled) { l12WakeCheck(); l12Restore(false); }   // HP patch 12: normally undone at the active action already
 	// Leave the EC GPE enable set: it is the EC's runtime GPE, which ACPI keeps
 	// enabled while awake anyway. Clearing it here (0.5.4 before this fix) could
 	// switch it off for the whole session when ACPI had already re-enabled it,
@@ -3138,6 +3141,19 @@ void S0ixStandby::publish()
 		snprintf(lb, sizeof(lb), "%u link(s) set to PCI-PM L1.2 for the halt (CLKREQ# enabled on %u by -s0ixclkpm), %u already on, %u skipped (endpoint not in D3hot)",
 		         l12Applied, l12ClkSet, l12AlreadyOn, l12NotD3);
 		setProperty("PCI-PM L1.2 last sleep", lb);
+		char wb[512]; size_t wn = 0; wb[0] = 0;   // HP patch 12
+		for (uint32_t i = 0; i < l12Count; i++) {
+			const L12Link &l = l12[i];
+			if (!l.ran) continue;
+			const int r = snprintf(wb + wn, sizeof(wb) - wn,
+			      "%s%02x:00.0: undone at the %s action, port ctl1 0x%08x, ID 0x%08x -> 0x%08x, LnkSta 0x%04x; wake action: port ctl1 0x%08x, ID 0x%08x, PMCSR 0x%04x",
+			      wn ? "; " : "", pci[l.ep].bus, l.atActive ? "active" : "wake", l.p1Act, l.id0, l.id1, l.lnkSta,
+			      l.p1Wake, l.idWake, l.pmWake);
+			if (r < 0) break;
+			wn += (size_t)r;
+			if (wn >= sizeof(wb)) { wn = sizeof(wb) - 1; break; }
+		}
+		setProperty("PCI-PM L1.2 last wake", wn ? wb : "nothing to undo");
 	}
 	if (ltrIgnoreMask && ltrIgnoreDone) {
 		char lb[96];

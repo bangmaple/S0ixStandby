@@ -850,7 +850,7 @@ void S0ixStandby::l12Apply()
 	l12Applied = l12AlreadyOn = l12NotD3 = l12ClkSet = 0;
 	for (uint32_t i = 0; i < l12Count; i++) {
 		L12Link &l = l12[i];
-		l.active = false;
+		l.active = l.ran = false;
 		PciRec &p = pci[l.port], &e = pci[l.ep];
 		if (!p.dev || !e.dev) continue;
 		if ((e.dev->configRead16(e.pmCap + 4) & 3) != 3) { l12NotD3++; continue; }
@@ -893,13 +893,24 @@ void S0ixStandby::l12Apply()
 	l12Ran = l12Count != 0;
 }
 
-void S0ixStandby::l12Restore()
+// HP patch 12: called from IOPlatformActiveAction (interrupts off, boot CPU
+// only; config access takes a spinlock at most). It has to be there: right
+// after the active actions IOPCIFamily restores every bridge
+// (restoreMachineState -> _restoreDeviceState), which writes the port's awake
+// L1SS values, Control 2 then Control 1, usually 0. Run after that, as before
+// 0.10.63, the port lost T_POWER_ON and its L1.2 enable while the link was in
+// L1.2 with the endpoint's enable still set. L1.2 must go off downstream first
+// (PCIe r6.0 5.5.4, Linux pci_restore_aspm_l1ss_state()). The wake action calls
+// it too, for a sleep that ended before the halt; otherwise that call does nothing.
+void S0ixStandby::l12Restore(bool atActive)
 {
 	for (uint32_t i = l12Count; i-- > 0;) {
 		L12Link &l = l12[i];
 		if (!l.active) continue;
 		PciRec &p = pci[l.port], &e = pci[l.ep];
 		const uint16_t epClk = l.clkpm ? (uint16_t)(1u << 8) : 0;
+		l.p1Act = p.dev->configRead32(p.l1ssCap + 8);
+		l.id0 = e.dev->configRead32(kIOPCIConfigVendorID);   // brings the link to L0 with both ends still set up for L1.2
 		// ASPM L1 off (endpoint first).
 		e.dev->configWrite16(e.pcieCap + 0x10, (uint16_t)((l.lnkSaved[1] & ~0x0003u) | epClk));
 		p.dev->configWrite16(p.pcieCap + 0x10, (uint16_t)(l.lnkSaved[0] & ~0x0003u));
@@ -914,6 +925,23 @@ void S0ixStandby::l12Restore()
 		// LnkCtl as macOS had it (ASPM, CLKREQ#), port first.
 		p.dev->configWrite16(p.pcieCap + 0x10, l.lnkSaved[0]);
 		e.dev->configWrite16(e.pcieCap + 0x10, l.lnkSaved[1]);
+		l.id1 = e.dev->configRead32(kIOPCIConfigVendorID);
+		l.lnkSta = p.dev->configRead16(p.pcieCap + 0x12);
+		l.atActive = atActive;
+		l.ran = true;
 		l.active = false;
+	}
+}
+
+// HP patch 12: wake action, reads only: what IOPCIFamily's bridge restore left.
+void S0ixStandby::l12WakeCheck()
+{
+	for (uint32_t i = 0; i < l12Count; i++) {
+		L12Link &l = l12[i];
+		if (!l.active && !l.ran) continue;
+		PciRec &p = pci[l.port], &e = pci[l.ep];
+		l.p1Wake = p.dev->configRead32(p.l1ssCap + 8);
+		l.idWake = e.dev->configRead32(kIOPCIConfigVendorID);
+		l.pmWake = e.dev->configRead16(e.pmCap + 4);
 	}
 }

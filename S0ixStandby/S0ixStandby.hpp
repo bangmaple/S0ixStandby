@@ -435,13 +435,20 @@ private:
 		uint32_t ctl1Port, ctl1Dev, ctl2, saved[4];
 		uint16_t lnkSaved[2];          // LnkCtl of port, endpoint at the sleep action
 		bool active, clkpm;            // clkpm: CLKREQ# enabled by -s0ixclkpm
+		// HP patch 12: wake record. id0: endpoint ID before L1.2 is undone,
+		// id1: after; p1Act / p1Wake: port Control 1 found at the active / wake
+		// action; idWake / pmWake: endpoint ID and PMCSR at the wake action.
+		uint32_t id0, id1, p1Act, p1Wake, idWake;
+		uint16_t lnkSta, pmWake;
+		bool atActive, ran;
 	};
 	L12Link l12[kMaxL12] {};
 	uint32_t l12Count {0}, l12Applied {0}, l12AlreadyOn {0}, l12NotD3 {0}, l12ClkSet {0};
 	bool l12Enabled {false}, l12Ran {false}, l12ClkPM {false};
 	void l12Setup();
 	void l12Apply();
-	void l12Restore();
+	void l12Restore(bool atActive);
+	void l12WakeCheck();
 	void setupPciDump();
 	void pciCapture(PciRec &r);
 	void pciSleep();
