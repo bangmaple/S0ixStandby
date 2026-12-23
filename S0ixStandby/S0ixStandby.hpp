@@ -419,11 +419,15 @@ private:
 		UInt8 pcieCap, pmCap;
 		uint16_t l1ssCap, ltrCap;
 		uint32_t lnkCap, devCap2, l1ssCapReg, l1ssCtl1, l1ssCtl2, ltrMax, l1ssCtl1Sleep, l1ssCtl2Sleep;
-		bool valid, sleepValid, client;
+		bool valid, sleepValid, sleepSkipped, client;
 	};
 	PciRec pci[kMaxPci] {};
 	uint32_t pciCount {0};
 	bool pciDump {false}, pciScanned {false};
+	// s0ixpcidumpmask: which parts of -s0ixpcidump run around the sleep (#14):
+	// 1 config reads at the sleep action (bus 0 only), 2 PMC LTR at the halt,
+	// 4 SATA/AHCI reads, 8 with 1: also functions behind a PCIe link (#14)
+	uint32_t pciDumpMask {7};
 	// -s0ixl12: PCI-PM L1.2 on root-port links for the halt (S0ixPci.cpp)
 	static constexpr uint32_t kMaxL12 = 6;
 	struct L12Link {
@@ -483,9 +487,35 @@ private:
 	void sataSlumberWake();
 	AhciSnap sataAtWake {};
 	uint16_t sataPmcsrWake {0xFFFF}, sataCmdWake {0xFFFF};
-	uint32_t sataCapWake {0xFFFFFFFF};
+	uint32_t sataCapWake {0xFFFFFFFF}, sataBar5Wake {0xFFFFFFFF};
+	uint64_t sataAbar {0};
+	uint8_t sataWakeHow {0};   // 1 read, 2 read with decoding briefly on, 3 BAR5 reset
 	uint8_t sataPmCap {0};
 	void sataEarlyWake();
+	// PME_Status at wake (S0ixPme.cpp, #9)
+	static constexpr uint32_t kMaxPme = 40;
+	IOPCIDevice *pmeDev[kMaxPme] {};
+	uint8_t pmeCap[kMaxPme] {}, pmeSlot[kMaxPme] {};
+	uint32_t pmeId[kMaxPme] {};
+	uint16_t pmeAtSleep[kMaxPme] {}, pmeAtWake[kMaxPme] {};
+	uint32_t pmeCount {0};
+	bool pmeSleepValid {false}, pmeWakeValid {false};
+	void setupPme();
+	void pmeSleep();
+	void pmeWake();
+	void pmePublish();
+	// -s0ixsatadevslp / -s0ixsatad3 (S0ixSata.cpp, #30)
+	bool sataDevslp {false}, sataD3 {false};
+	uint32_t sataDevslpSet {0};             // ports put in DevSleep at the sleep action
+	uint32_t sataDevslpExit {0}, sataDevslpExitFail {0};
+	uint32_t sataExitUs[8] {}, sataExitSsts[8] {};
+	bool sataD3Set {false};
+	uint16_t sataPmcsrSaved {0xFFFF}, sataPmcsrD3 {0xFFFF}, sataPmcsrD0 {0xFFFF};
+	const char *sataD3Note {nullptr};
+	void sataD3Sleep();
+	void sataD3Wake();
+	void sataDevslpWake();
+	void sataPublishWake();
 	void publishLtr();
 	void setupLtrIgnore();
 	// -s0ixtpmidle (S0ixTpm.cpp, #22)

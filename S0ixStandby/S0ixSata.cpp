@@ -56,7 +56,7 @@ const char *ipmName(uint32_t ipm)
 
 void S0ixStandby::setupSata()
 {
-	if (!pciDump && !sataSlumber) return;
+	if (!pciDump && !sataSlumber && !sataD3) return;
 	if (sataReg) return;
 	OSDictionary *match = serviceMatching("IOPCIDevice");
 	OSIterator *it = match ? getMatchingServices(match) : nullptr;
@@ -79,8 +79,9 @@ void S0ixStandby::setupSata()
 	sataId = found->configRead32(kIOPCIConfigVendorID);
 	const uint32_t bar5 = found->configRead32(kIOPCIConfigBaseAddress5);
 	const uint64_t abar = bar5 & ~0xFULL;
+	sataAbar = abar;
 	if (!abar || bar5 == 0xFFFFFFFF) { setProperty("SATA link PM", "AHCI BAR5 not assigned"); return; }
-	if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(abar, 0x800, sataSlumber ? kIODirectionInOut : kIODirectionIn)) {
+	if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(abar, 0x800, (sataSlumber || sataD3) ? kIODirectionInOut : kIODirectionIn)) {
 		sataMap = md->map(kIOMapInhibitCache);
 		md->release();
 	}
@@ -90,6 +91,10 @@ void S0ixStandby::setupSata()
 	sataPi = sataReg[kPi / 4] & 0xFF;   // ports 0-7 fit the 2 KB mapped
 	sataCapture(sataAwake);
 	if (pciDump) publishSata();
+	if (sataD3)
+		setProperty("SATA D3", !sataPmCap ? "on (-s0ixsatad3), but the controller has no PCI PM capability"
+		            : (found->configRead16(sataPmCap + 4) & 8) ? "on (-s0ixsatad3): not run yet"
+		            : "on (-s0ixsatad3), but PMCSR No_Soft_Reset is 0: D3hot would reset the controller, not used");
 	if (sataSlumber)
 		setProperty("SATA Slumber", (sataAwake.cap >> 26) & 1 ? "on (-s0ixsataslumber): not run yet"
 		                                                         : "on (-s0ixsataslumber), but the HBA has no ALPM (CAP.SALP 0)");
@@ -109,10 +114,11 @@ bool waitIpm(volatile uint32_t *ssts, uint32_t ipm, uint32_t us)
 void S0ixStandby::sataSlumberSleep()
 {
 	sataAspSet = 0;
+	sataDevslpSet = 0;
 	if (!sataReg || !sataSlumber) return;
-	const uint32_t cap = sataReg[kCap / 4];
+	const uint32_t cap = sataReg[kCap / 4], cap2 = sataReg[kCap2 / 4];
 	if (cap == 0xFFFFFFFF || !((cap >> 26) & 1)) return;      // not decoding / no ALPM
-	static char buf[1100];   // sleep action only: off the kernel stack
+	static char buf[1500];   // sleep action only: off the kernel stack
 	size_t n = 0;
 	buf[0] = 0;
 	for (uint32_t p = 0; p < 8; p++) {
@@ -141,6 +147,7 @@ void S0ixStandby::sataSlumberSleep()
 		bool act = ((st >> 8) & 0xF) == 1;
 		if (!act) { *cmd = asp | (1u << 28); act = waitIpm(ssts, 1, 10000); }
 		bool slm = false, back = false;
+		const char *devNote = nullptr;
 		uint32_t pre[6] = {}, post[6] = {};                     // PxCMD, PxCI, PxSACT, PxTFD, PxSERR, PxIS
 		auto snapRegs = [&](uint32_t *v) {
 			v[0] = *cmd; v[1] = r[kPxCi / 4]; v[2] = r[kPxSact / 4];
@@ -152,6 +159,20 @@ void S0ixStandby::sataSlumberSleep()
 			*cmd = asp | (6u << 28);
 			slm = waitIpm(ssts, 6, 50000);
 			snapRegs(post);
+			if (slm && sataDevslp) {
+				// -s0ixsatadevslp: Slumber -> DevSleep by software (PxCMD.ICC 8,
+				// AHCI 1.3.1 3.3.7), for HBAs where aggressive DevSleep never
+				// fires (G83/HS: Slumber through a 13 min sleep, DITO 10 s).
+				const uint32_t dv = r[kPxDevslp / 4];
+				if (!((cap2 >> 3) & 1) || !((dv >> 1) & 1)) {
+					devNote = (cap2 >> 3) & 1 ? "DevSleep: port not DevSleep-capable (PxDEVSLP.DSP 0)" : "DevSleep: HBA has no DevSleep (CAP2.SDS 0)";
+				} else {
+					for (int t = 0; t < 5000 && (*cmd >> 28); t++) IODelay(10);
+					*cmd = asp | (8u << 28);
+					if (waitIpm(ssts, 8, 50000)) { sataDevslpSet |= 1u << p; devNote = "DevSleep taken"; }
+					else devNote = "DevSleep request not taken, left in Slumber";
+				}
+			}
 			if (!slm) {
 				// Don't leave the link Active for the halt: an idle link only
 				// re-enters a low-power state after a command completes (#30).
@@ -165,6 +186,7 @@ void S0ixStandby::sataSlumberSleep()
 		      slm ? "Slumber" : act ? "Slumber request not taken" : "didn't wake from Partial",
 		      (act && !slm) ? (back ? ", link back to Partial" : ", Partial request not taken either") : "",
 		      st, *ssts, c, c & 1));
+		if (devNote) snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, ", %s (SSTS 0x%x)", devNote, *ssts));
 		if (act)
 			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
 			      " [before Slumber: ICC %u CI 0x%x SACT 0x%x TFD 0x%x SERR 0x%x IS 0x%x;"
@@ -172,7 +194,7 @@ void S0ixStandby::sataSlumberSleep()
 			      pre[0] >> 28, pre[1], pre[2], pre[3], pre[4], pre[5],
 			      post[0] >> 28, post[1], post[2], post[3], post[4], post[5]));
 	}
-	static char out[1160];
+	static char out[1560];
 	snprintf(out, sizeof(out), "-s0ixsataslumber at the last sleep action: %s", n ? buf : "no implemented port");
 	setProperty("SATA Slumber", out);
 	LOG("SATA %s", out);
@@ -231,14 +253,138 @@ void S0ixStandby::sataEarlyWake()
 	sataCmdWake = 0xFFFF;
 	sataCapWake = 0xFFFFFFFF;
 	if (!sataReg) return;
+	sataD3Wake();   // D0 first: nothing below answers in D3hot
+	if (pciDump && !(pciDumpMask & 4) && !sataSlumber && !sataD3) return;
 	if (sataDev) {
 		sataCmdWake = sataDev->configRead16(kIOPCIConfigCommand);
 		if (sataPmCap) sataPmcsrWake = sataDev->configRead16(sataPmCap + 4);
 	}
-	// Raw CAP even if the sample turns out invalid: all-ones with memory
-	// decoding on means the AHCI registers themselves didn't answer (#30).
-	if (sataCmdWake == 0xFFFF || (sataCmdWake & 2)) sataCapWake = sataReg[kCap / 4];
-	sataCapture(sataAtWake);
+	sataBar5Wake = sataDev ? sataDev->configRead32(kIOPCIConfigBaseAddress5) : 0xFFFFFFFF;
+	sataWakeHow = 0;
+	if (sataCmdWake == 0xFFFF || (sataCmdWake & 2)) {
+		// Raw CAP even if the sample turns out invalid: all-ones with memory
+		// decoding on means the AHCI registers themselves didn't answer (#30).
+		sataCapWake = sataReg[kCap / 4];
+		sataCapture(sataAtWake);
+		sataDevslpWake();
+		sataWakeHow = 1;
+	} else if ((sataBar5Wake & ~0xFu) == (uint32_t)sataAbar) {
+		// Decoding off but BAR5 intact (G83/HS: Command 0x0000 at the wake
+		// action): turn memory decoding on for these reads only, then put the
+		// Command register back exactly as it was. Before any driver runs.
+		sataDev->configWrite16(kIOPCIConfigCommand, (uint16_t)(sataCmdWake | 2));
+		(void)sataDev->configRead16(kIOPCIConfigCommand);   // post the write
+		sataCapWake = sataReg[kCap / 4];
+		sataCapture(sataAtWake);
+		sataDevslpWake();
+		sataDev->configWrite16(kIOPCIConfigCommand, sataCmdWake);
+		sataWakeHow = 2;
+	} else {
+		sataWakeHow = 3;   // BAR5 reset too: decoding would hit a wrong address
+		sataDevslpExitFail = sataDevslpSet;   // left to the driver's next command
+		sataDevslpSet = 0;
+	}
+}
+
+// -s0ixsatad3 (opt-in, #30): with the drivers asleep, macOS has already
+// turned off the AHCI controller's decoding at wake (G83/HS: Command 0x0000)
+// but leaves it in D0, so the PMC sees SATA_D3 0. Last at the Deep Idle sleep
+// action: D3hot, PME disabled. Only when PMCSR No_Soft_Reset is 1, so the
+// controller keeps its state across D3hot -> D0. First at the wake action,
+// before any read or I/O: back to D0 with the saved PMCSR, then 10 ms (PCI PM
+// 1.2: D3hot -> D0 recovery).
+void S0ixStandby::sataD3Sleep()
+{
+	sataD3Set = false;
+	sataPmcsrD3 = sataPmcsrD0 = 0xFFFF;
+	sataD3Note = nullptr;
+	if (!sataD3 || !sataDev || !sataPmCap) return;
+	const uint16_t pm = sataDev->configRead16(sataPmCap + 4);
+	sataPmcsrSaved = pm;
+	if (pm == 0xFFFF) { sataD3Note = "PMCSR read all-ones, not used"; return; }
+	if (!(pm & 8)) { sataD3Note = "No_Soft_Reset 0, not used"; return; }
+	if (pm & 3) { sataD3Note = "already not in D0, left alone"; return; }
+	sataDev->configWrite16(sataPmCap + 4, (uint16_t)((pm & ~(3 | 0x0100)) | 3 | 0x8000));
+	IODelay(10000);
+	sataPmcsrD3 = sataDev->configRead16(sataPmCap + 4);
+	sataD3Set = (sataPmcsrD3 & 3) == 3;
+	if (!sataD3Set) sataD3Note = "D3hot write not taken";
+}
+
+void S0ixStandby::sataD3Wake()
+{
+	if (!sataD3Set || !sataDev) return;
+	sataDev->configWrite16(sataPmCap + 4, (uint16_t)((sataPmcsrSaved & ~3) & ~0x8000));
+	IODelay(10000);
+	sataPmcsrD0 = sataDev->configRead16(sataPmCap + 4);
+	sataD3Set = false;
+	if (sataPmcsrD0 & 3) sataD3Note = "D0 write not taken at wake";
+}
+
+// -s0ixsatadevslp: leave DevSleep before any I/O (ICC 1, Active). The HBA
+// would also leave it at the driver's next command; doing it here records
+// whether the link comes back (DevSleep exit: DETO + MDAT, at most ~300 ms).
+// Called with memory decoding on.
+void S0ixStandby::sataDevslpWake()
+{
+	sataDevslpExit = sataDevslpExitFail = 0;
+	if (!sataDevslp) return;
+	// Also a port that took DevSleep late, after the request timed out
+	for (uint32_t p = 0; p < 8; p++)
+		if ((sataPi & (1u << p)) && ((sataReg[(kPortBase + p * kPortStride + kPxSsts) / 4] >> 8) & 0xF) == 8)
+			sataDevslpSet |= 1u << p;
+	if (!sataDevslpSet) return;
+	for (uint32_t p = 0; p < 8; p++) {
+		if (!((sataDevslpSet >> p) & 1)) continue;
+		volatile uint32_t *r = sataReg + (kPortBase + p * kPortStride) / 4;
+		volatile uint32_t *cmd = r + kPxCmd / 4, *ssts = r + kPxSsts / 4;
+		for (int t = 0; t < 5000 && (*cmd >> 28); t++) IODelay(10);
+		*cmd = (*cmd & ~0xF0000000u) | (1u << 28);
+		uint32_t us = 0;
+		bool ok = false;
+		for (; us <= 500000; us += 100) {
+			const uint32_t v = *ssts;
+			if ((v & 0xF) == 3 && ((v >> 8) & 0xF) == 1) { ok = true; break; }
+			IODelay(100);
+		}
+		sataExitUs[p] = us;
+		sataExitSsts[p] = *ssts;
+		if (ok) sataDevslpExit |= 1u << p; else sataDevslpExitFail |= 1u << p;
+	}
+	sataDevslpSet = 0;
+}
+
+// Later in the wake action (not at the early-wake hook): what D3 and the
+// DevSleep exit did.
+void S0ixStandby::sataPublishWake()
+{
+	static char buf[400];
+	size_t n = 0;
+	if (sataD3) {
+		if (sataPmcsrD3 != 0xFFFF)
+			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
+			      "-s0ixsatad3 at the last Deep Idle: PMCSR 0x%04x -> D3hot 0x%04x at sleep, 0x%04x at wake (D%u)%s%s",
+			      sataPmcsrSaved, sataPmcsrD3, sataPmcsrD0, sataPmcsrD0 & 3,
+			      sataD3Note ? ", " : "", sataD3Note ? sataD3Note : ""));
+		else if (sataD3Note)
+			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, "-s0ixsatad3 at the last Deep Idle: %s (PMCSR 0x%04x)",
+			      sataD3Note, sataPmcsrSaved));
+		if (n) setProperty("SATA D3", buf);
+	}
+	if (sataDevslp && (sataDevslpExit || sataDevslpExitFail)) {
+		n = 0;
+		for (uint32_t p = 0; p < 8; p++) {
+			const bool ok = (sataDevslpExit >> p) & 1, bad = (sataDevslpExitFail >> p) & 1;
+			if (!ok && !bad) continue;
+			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, "%sport %u: %s (SSTS 0x%x)", n ? "; " : "", p,
+			      ok ? "left DevSleep" : sataWakeHow == 3 ? "not woken here (BAR5 reset), left to the driver"
+			         : "link not back after 500 ms, left to the driver", sataExitSsts[p]));
+			if (ok) snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, " in %u us", sataExitUs[p]));
+		}
+		setProperty("SATA DevSleep exit", buf);
+		LOG("SATA DevSleep exit: %s", buf);
+		sataDevslpExit = sataDevslpExitFail = 0;
+	}
 }
 
 void S0ixStandby::publishSata()
@@ -284,9 +430,16 @@ void S0ixStandby::publishSata()
 		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
 		      "; controller at wake (before I/O): D%u (PMCSR 0x%04x), Command 0x%04x (memory decoding %s), CAP 0x%08x",
 		      sataPmcsrWake & 3, sataPmcsrWake, sataCmdWake, (sataCmdWake & 2) ? "on" : "off", sataCapWake));
-		if (!(sataCmdWake & 2))
-			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, " -> port registers not read: memory decoding off"));
-		else if (sataCapWake == 0xFFFFFFFF)
+		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, ", BAR5 0x%08x", sataBar5Wake));
+		if (sataWakeHow == 3)
+			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
+			      " -> port registers not read: memory decoding off and BAR5 reset (config space lost across the sleep)"));
+		else if (sataWakeHow == 0)
+			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, " -> port registers not read"));
+		if (sataWakeHow == 2)
+			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, " (decoding off: enabled for this read only, Command restored)"));
+		if (sataWakeHow == 3 || sataWakeHow == 0) {
+		} else if (sataCapWake == 0xFFFFFFFF)
 			snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n, " -> AHCI registers read all-ones with decoding on"));
 		else if (sataAtWake.valid) {
 			const AhciSnap &w = sataAtWake;

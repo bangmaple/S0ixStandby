@@ -160,6 +160,12 @@ void S0ixStandby::publishPci(const char *key, bool atSleep)
 	char line[384];
 	for (uint32_t k = 0; k < pciCount; k++) {
 		const PciRec &r = pci[k];
+		if (atSleep && r.sleepSkipped) {
+			snprintf(line, sizeof(line), "%02x:%02x.%x %04x:%04x: not read at sleep (behind a PCIe link: "
+			         "a read can keep the link awake; s0ixpcidumpmask=15 reads it)", r.bus, r.slot, r.fn, r.vid, r.did);
+			if (OSString *s = OSString::withCString(line)) { arr->setObject(s); s->release(); }
+			continue;
+		}
 		if (atSleep ? !r.sleepValid : !r.valid) continue;
 		pciFormat(r, atSleep, line, sizeof(line));
 		if (OSString *s = OSString::withCString(line)) { arr->setObject(s); s->release(); }
@@ -174,7 +180,13 @@ void S0ixStandby::pciSleep()
 	for (uint32_t k = 0; k < pciCount; k++) {
 		PciRec &r = pci[k];
 		r.sleepValid = false;
+		r.sleepSkipped = false;
 		if (!r.dev) continue;
+		// A config read to a function behind a PCIe link brings the link out of
+		// L1 / L1.2 at the sleep action, and on some platforms it doesn't go back:
+		// ThinkPad E16 Gen 3, both NVMe root ports with L1.2 -> package PC3 99 %,
+		// SLP_S0 0 (#14). Bus 0 has no link to wake. Bit 8 reads them anyway.
+		if (r.bus != 0 && !(pciDumpMask & 8)) { r.sleepSkipped = true; continue; }
 		r.pmSleep = r.pmCap ? r.dev->configRead16(r.pmCap + 4) : 0xFFFF;
 		r.lnkCtlSleep = r.pcieCap ? r.dev->configRead16(r.pcieCap + 0x10) : 0;
 		r.l1ssCtl1Sleep = r.l1ssCap ? r.dev->configRead32(r.l1ssCap + 8) : 0;
@@ -239,7 +251,7 @@ bool S0ixStandby::ltrPageOk() const
 void S0ixStandby::ltrCaptureHalt()
 {
 	ltrHaltValid = false;
-	if (!pciDump || !ltrPageOk()) return;
+	if (!pciDump || !(pciDumpMask & 2) || !ltrPageOk()) return;
 	for (uint32_t i = 0; i < kLtrWords; i++) ltrAtHalt[i] = counterPage[(kLtrFirst - 0x1000u) / 4u + i];
 	ltrHaltValid = true;
 }

@@ -61,8 +61,17 @@
 //              -s0ixsataslumber  at the Deep Idle sleep action, SATA ports with ALPE set
 //                          get ASP (Slumber) and the idle link goes to Slumber, so
 //                          aggressive DevSleep can follow; ASP restored at wake (#30)
+//              (always, read-only) "PME status at wake": bus-0 functions with PMCSR
+//                          PME_Status set at the wake action (GPE 0x6d sources, #9)
+//              -s0ixsatadevslp  implies -s0ixsataslumber; then Slumber -> DevSleep by
+//                          software (ICC 8); left (ICC 1) first thing at wake (#30)
+//              -s0ixsatad3  AHCI controller in D3hot last at the sleep action (only with
+//                          PMCSR No_Soft_Reset 1), D0 first thing at wake (#30)
 //              s0ixd3skip=LIST  functions -s0ixd3 leaves in D0: device IDs (a76d) or
 //                          bus-0 slots (0d.3), hex, comma separated (#9)
+//              s0ixpcidumpmask=N  parts of -s0ixpcidump around the sleep: 1 config reads at
+//                          the sleep action (bus 0), 2 PMC LTR at the halt, 4 SATA reads,
+//                          8 with 1: also functions behind a PCIe link (default 7, #14)
 //              -s0ixtpmidle  once at start: firmware TPM (Intel PTT) CRB go idle and
 //                          locality relinquished, as Linux tpm_crb (S0ixTpm.cpp, #22)
 //              (default)   AMT Serial-over-LAN (00:16.3) to D3hot for the Deep
@@ -466,7 +475,14 @@ bool S0ixStandby::start(IOService *provider)
 	lpssPM = bootArg("-s0ixlpssd3");
 	tpmIdle = bootArg("-s0ixtpmidle");
 	pciDump = bootArg("-s0ixpcidump");
+	{
+		uint32_t m = 7;
+		if (PE_parse_boot_argn("s0ixpcidumpmask", &m, sizeof(m))) pciDumpMask = m & 0xF;
+	}
 	sataSlumber = bootArg("-s0ixsataslumber");
+	sataDevslp = bootArg("-s0ixsatadevslp");
+	sataD3 = bootArg("-s0ixsatad3");
+	if (sataDevslp) sataSlumber = true;   // DevSleep is entered from Slumber (CAP2.DESO)
 	l12Enabled = bootArg("-s0ixl12");
 	l12ClkPM = l12Enabled && bootArg("-s0ixclkpm");
 	{ uint32_t m = 0; if (PE_parse_boot_argn("s0ixltrignore", &m, sizeof(m))) ltrIgnoreMask = m; }
@@ -658,6 +674,9 @@ bool S0ixStandby::start(IOService *provider)
 		setProperty("DSM function filter", f);
 	}
 	setProperty("Sleep count", (unsigned long long)0, 32);
+	// From the start, so a reader that samples it at the first sleep (the app's
+	// History) has a "before" value: published only after a wake until 0.10.20.
+	setProperty("Total residency us", (unsigned long long)0, 64);
 
 	// Register for the sleep/wake platform action queues. XNU installs these
 	// after start() succeeds (IOService.cpp, IOInstallServiceSleepPlatformActions).
@@ -665,6 +684,7 @@ bool S0ixStandby::start(IOService *provider)
 	setProperty("IOPlatformWakeAction", (unsigned long long)kActionPriority, 32);
 	setupLtrIgnore();
 	setupTpm();
+	setupPme();
 	if (cstateMask || (pmcDump && counterPage) || gatingPtr || pm1EnPort || gpe0StsPort || traceByte ||
 	    (pciDump && ltrPageOk()) || isArrowLake(cpuModel)) {
 		// Boot-CPU snapshot right around the Deep Idle halt (MSR/MMIO reads only).
@@ -747,6 +767,8 @@ void S0ixStandby::free()
 	OSSafeReleaseNULL(ltrWMap);
 	OSSafeReleaseNULL(sataMap); sataReg = nullptr;
 	OSSafeReleaseNULL(sataDev);
+	for (uint32_t i = 0; i < pmeCount; i++) OSSafeReleaseNULL(pmeDev[i]);
+	pmeCount = 0;
 	OSSafeReleaseNULL(acTimer);
 	OSSafeReleaseNULL(battTimer);
 	OSSafeReleaseNULL(workLoop);
@@ -1152,16 +1174,22 @@ void S0ixStandby::scanTimerFired(OSObject *owner, IOTimerEventSource *)
 		self->scanUnbound();
 }
 
-// Realtek RTS522A (10ec:522a) chip-level power-down before PCI D3hot.
-// Putting an unbound RTS522A in D3hot alone leaves internal PHY/clock domains
-// active and keeps its PCIe root port (e.g. PMC SPA) from gating, holding
+// Realtek RTS522A / RTS524A / RTS525A (10ec:522a, 10ec:524a, 10ec:525a)
+// chip-level power-down before PCI D3hot.
+// Putting an unbound reader in D3hot alone leaves internal PHY/clock domains
+// active and keeps its PCIe root port (e.g. PMC SPA/SPB) from gating, holding
 // SLP_S0 at 0 even at PC10 99%. Sequence matches Linux rts522a_force_power_down
-// (drivers/misc/cardreader/rts5227.c) via the BAR0 HAIMR register (0x10).
+// (rts5227.c) and rts52xa_force_power_down (rts5249.c) via the HAIMR register
+// (0x10; BAR0 on 522A/524A, BAR1 on 525A per rtsx_pcr.c).
 void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
 {
 	if (!rtsxPM || !dev || dev->getClient()) return;
 	uint32_t id = dev->configRead32(kIOPCIConfigVendorID);
-	if ((id & 0xFFFFu) != 0x10ECu || (id >> 16) != 0x522Au) return;
+	uint16_t vid = (uint16_t)(id & 0xFFFFu);
+	uint16_t did = (uint16_t)(id >> 16);
+	if (vid != 0x10ECu || (did != 0x522Au && did != 0x524Au && did != 0x525Au)) return;
+	const char *chip = (did == 0x525Au) ? "RTS525A" : (did == 0x524Au ? "RTS524A" : "RTS522A");
+	const char *prop = (did == 0x525Au) ? "RTS525A PM" : (did == 0x524Au ? "RTS524A PM" : "RTS522A PM");
 	UInt8 pmCap = 0;
 	if (!dev->findPCICapability(kIOPCIPowerManagementCapability, &pmCap) || !pmCap) return;
 	uint16_t pm = dev->configRead16(pmCap + 4);
@@ -1177,10 +1205,14 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
 		dev->configWrite16(kIOPCIConfigCommand, (uint16_t)(cmd | 0x0402u));
 		IOSleep(2);
 	}
-	IOMemoryMap *map = dev->mapDeviceMemoryWithIndex(0);
+	UInt8 barReg = (did == 0x525Au) ? kIOPCIConfigBaseAddress1 : kIOPCIConfigBaseAddress0;
+	IOMemoryMap *map = dev->mapDeviceMemoryWithRegister(barReg, kIOMapInhibitCache);
+	// No fallback on the 525A: its registers are in BAR1 only, and memory
+	// range 0 may be something else.
+	if (!map && did != 0x525Au) map = dev->mapDeviceMemoryWithIndex(0);
 	if (!map || !map->getVirtualAddress() || map->getLength() < 0x100) {
 		OSSafeReleaseNULL(map);
-		setProperty("RTS522A PM", "failed to map BAR0");
+		setProperty(prop, did == 0x525Au ? "failed to map BAR1" : "failed to map BAR0");
 		return;
 	}
 	volatile uint32_t *haimr = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + 0x10);
@@ -1208,10 +1240,10 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
 	ok &= wrReg(0xFE58, 0x01, 0x01);  // PM_CLK_FORCE_CTL |= CLK_PM_EN
 	ok &= wrReg(0xFF01, 0xFF, 0x00);  // AUTOLOAD_CFG_BASE + 1 = 0
 	ok &= wrReg(0xFF02, 0xFF, 0x00);  // AUTOLOAD_CFG_BASE + 2 = 0
-	ok &= wrReg(0xFF03, 0x81, 0x00);  // PETXCFG: FORCE_CLKREQ_HIGH=0 (b7), RELINK_TIME=0 (b0)
-	ok &= wrReg(0xFF7C, 0x80, 0x00);  // RTS522A_AUTOLOAD_CFG1: CD_RESUME_EN=0
-	ok &= wrReg(0xFF7E, 0x11, 0x10);  // RTS522A_PM_CTRL3: D3_DELINK_MODE_EN=1, b0=0
-	ok &= wrReg(0xFF78, 0x30, 0x20);  // RTS522A_PME_FORCE_CTL: disable wake PME
+	ok &= wrReg(0xFF03, 0x81, 0x00);  // PETXCFG: FORCE_CLKREQ_LOW=0 (b7), RELINK_TIME=0 (b0)
+	ok &= wrReg(0xFF7C, 0xF0, 0x00);  // RTS522A/524A_AUTOLOAD_CFG1: CD_RESUME_EN_MASK=0
+	ok &= wrReg(0xFF7E, 0x11, 0x10);  // RTS522A/524A_PM_CTRL3: D3_DELINK_MODE_EN=1, b0=0
+	ok &= wrReg(0xFF78, 0x30, 0x20);  // RTS522A/524A_PME_FORCE_CTL: disable wake PME
 	ok &= wrReg(0xFC00, 0x03, 0x03);  // FPDCTL: ALL_POWER_DOWN
 	uint8_t clkA = 0xFF, petxA = 0xFF, pm3A = 0xFF, pmeA = 0xFF, fpdA = 0xFF;
 	(void)rdReg(0xFE58, clkA);
@@ -1221,10 +1253,10 @@ void S0ixStandby::rtsxPowerDown(IOPCIDevice *dev)
 	(void)rdReg(0xFC00, fpdA);
 	map->release();
 	char msg[192];
-	snprintf(msg, sizeof(msg), "10ec:522a ok=%u rd=%u CLK %02x->%02x PETX %02x->%02x PM3 %02x->%02x PME %02x->%02x FPD %02x->%02x",
-	         ok ? 1 : 0, r0 ? 1 : 0, clkB, clkA, petxB, petxA, pm3B, pm3A, pmeB, pmeA, fpdB, fpdA);
-	setProperty("RTS522A PM", msg);
-	LOG("RTS522A: %s", msg);
+	snprintf(msg, sizeof(msg), "10ec:%04x ok=%u rd=%u CLK %02x->%02x PETX %02x->%02x PM3 %02x->%02x PME %02x->%02x FPD %02x->%02x",
+	         did, ok ? 1 : 0, r0 ? 1 : 0, clkB, clkA, petxB, petxA, pm3B, pm3A, pmeB, pmeA, fpdB, fpdA);
+	setProperty(prop, msg);
+	LOG("%s: %s", chip, msg);
 }
 
 void S0ixStandby::scanUnbound()
@@ -2096,7 +2128,7 @@ IOReturn S0ixStandby::callPlatformFunction(const OSSymbol *functionName, bool wa
 			ltrCaptureHalt();
 			if (arlOn) { arlCapture(arlHalt, false); arlHaltValid = true; }
 			if (arlOn && pciDump) ioeLtrCaptureHalt();
-			if (pciDump) sataHalt();
+			if (pciDump && (pciDumpMask & 4)) sataHalt();
 			return kIOReturnSuccess;
 		}
 		if (functionName->isEqualTo("IOPlatformActiveAction")) {
@@ -2303,10 +2335,20 @@ void S0ixStandby::traceSetup()
 	// Read-only: which candidate bytes read 0x00, to choose one that's free.
 	{
 		char z[400]; size_t n = 0; z[0] = 0;
+		// Majority of three reads per byte into a table first, then ranges:
+		// 0x72/0x73 has no lock shared with AppleRTC/SMM (see the write check
+		// below), so one read can lose a race and split a range.
+		bool isZero[0x80];
+		for (uint32_t k = 0; k < 0x80; k++) {
+			int zc = 0;
+			for (int r = 0; r < 3; r++) zc += cmosRamRead((uint8_t)(0x80 + k)) == 0;
+			isZero[k] = zc >= 2;
+		}
+		auto zero = [&](uint32_t k) { return isZero[k - 0x80]; };
 		for (uint32_t i = 0x80; i <= 0xFF; ) {
-			if (cmosRamRead((uint8_t)i) != 0) { i++; continue; }
+			if (!zero(i)) { i++; continue; }
 			uint32_t j = i;
-			while (j + 1 <= 0xFF && cmosRamRead((uint8_t)(j + 1)) == 0) j++;
+			while (j + 1 <= 0xFF && zero(j + 1)) j++;
 			int r = (j > i) ? snprintf(z + n, sizeof(z) - n, "%s0x%02x-0x%02x", n ? " " : "", i, j)
 			                : snprintf(z + n, sizeof(z) - n, "%s0x%02x", n ? " " : "", i);
 			if (r > 0) n = (size_t)r < sizeof(z) - n ? n + (size_t)r : sizeof(z) - 1;
@@ -2362,15 +2404,27 @@ void S0ixStandby::traceSetup()
 	else
 		snprintf(buf, sizeof(buf), "CMOS 0x%02x: no trace from the previous boot (byte was 0x%02x)", idx, prev);
 	traceByte = (uint8_t)idx;
-	trace(kTraceBoot);
 	// Read back at once: tells a byte the chipset ignores (extended bank
-	// disabled or locked) apart from one the firmware clears at boot.
-	uint8_t back = cmosRamRead(traceByte);
+	// disabled or locked) apart from one the firmware clears at boot. The
+	// 0x72/0x73 index/data pair has no lock shared with AppleRTC or SMM, so a
+	// single access at boot can lose a race (840 G8: one boot read 0x00, the
+	// trace worked afterwards): up to 3 tries, 1 ms apart.
+	uint8_t back = 0;
+	int tries = 0;
+	while (tries < 3) {
+		tries++;
+		trace(kTraceBoot);
+		back = cmosRamRead(traceByte);
+		if (back == kTraceBoot) break;
+		IOSleep(1);
+	}
 	size_t n = strlen(buf);
-	if (back == kTraceBoot)
+	if (back == kTraceBoot && tries == 1)
 		snprintf(buf + n, sizeof(buf) - n, "; write check ok");
+	else if (back == kTraceBoot)
+		snprintf(buf + n, sizeof(buf) - n, "; write check ok on try %d (a concurrent CMOS access at boot)", tries);
 	else
-		snprintf(buf + n, sizeof(buf) - n, "; write check FAILED (wrote 0xa0, read 0x%02x): "
+		snprintf(buf + n, sizeof(buf) - n, "; write check FAILED 3 times (wrote 0xa0, read 0x%02x): "
 		         "the extended CMOS bank looks disabled or locked on this machine", back);
 	setProperty("Sleep trace", buf);
 	LOG("sleep trace %s", buf);
@@ -2731,7 +2785,7 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
 		if (self->lanPM) self->setupLanPM();
 		if (self->lpssPM) self->setupLpssPM();
 		if (self->pciDump || self->l12Enabled) self->setupPciDump();
-		if (self->sataSlumber && !self->pciDump && !self->l12Enabled) self->setupSata();
+		if ((self->sataSlumber || self->sataD3) && !self->pciDump && !self->l12Enabled) self->setupSata();
 		self->publishLog();
 		self->armTimer(sender, 60000);
 	}
@@ -2771,9 +2825,11 @@ void S0ixStandby::onSleep()
 	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
 	if (lastSleepType == kSleepTypeDeepIdle) ioeLtrSleep();
 	if (lastSleepType == kSleepTypeDeepIdle && l12Enabled) l12Apply(); else l12Ran = false;
-	if (pciDump) pciSleep();
+	if (pciDump && (pciDumpMask & 1)) pciSleep();
 	if (lastSleepType == kSleepTypeDeepIdle) sataSlumberSleep();
-	if (pciDump) sataSleep();
+	if (pciDump && (pciDumpMask & 4)) sataSleep();
+	if (lastSleepType == kSleepTypeDeepIdle) pmeSleep(); else pmeSleepValid = false;
+	if (lastSleepType == kSleepTypeDeepIdle) sataD3Sleep();   // last: MMIO reads all-ones after this
 	lpmSleepValid = false;
 	// The LPM registers sit in the same PMC page as the SLP_S0 counter only
 	// when that counter is PWRM+0x193C (TGL/ADL-P/RPL-P); checked here.
@@ -2819,6 +2875,7 @@ void S0ixStandby::onWake()
 {
 	trace(kTraceWakeStart);
 	ecFilterWake();
+	pmeWake();         // read-only, before any driver clears PME_Status (#9)
 	sataEarlyWake();   // read-only, before anything touches the SATA port (#30)
 	// First: give RTC wakes back before anything else runs.
 	if (rtcBlocked) {
@@ -2855,6 +2912,8 @@ void S0ixStandby::onWake()
 	lanWake();
 	lpssWake();
 	sataSlumberWake();
+	sataPublishWake();
+	pmePublish();
 	// Before any driver wakes: Apple's accelerator restarts the engines later.
 	if (gpuMMIO) {
 		dispCapture(dispAtWake, &dispAtSleep);
@@ -3105,7 +3164,10 @@ void S0ixStandby::publish()
 		         ishDid, snap.ishAckCount, snap.ishFwPre, snap.ishFwPost, snap.ishPmSleep & 3, snap.ishPmSleep);
 		setProperty("ISH PCI power state", s);
 	}
-	if (snap.lpmValid) {
+	if (hibResume) {
+		// The substate counters also restart in S4. Drop the previous cycle's sample.
+		removeProperty("Last LPM substates");
+	} else if (snap.lpmValid) {
 		uint32_t d0 = snap.lpmRes0Wake - snap.lpmRes0Sleep;
 		uint32_t d3 = snap.lpmRes3Wake - snap.lpmRes3Sleep;
 		uint64_t ms0 = (uint64_t)d0 * 1000ULL / 32768ULL;

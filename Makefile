@@ -42,7 +42,7 @@ LDFLAGS    := $(ARCH) -mkernel -nostdlib -Xlinker -kext -Xlinker -export_dynamic
               $(SDK)/Library/x86_64/libkmod.a $(KMODCXX) $(CCKEXT)
 
 OBJ        := $(BUILD)/$(CONFIG)/obj
-SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp $(KEXT)/S0ixArl.cpp $(KEXT)/S0ixTcss.cpp $(KEXT)/S0ixKbd.cpp
+SRCS_CPP   := $(KEXT)/$(KEXT).cpp $(KEXT)/S0ixGPU.cpp $(KEXT)/S0ixPci.cpp $(KEXT)/S0ixEcFilter.cpp $(KEXT)/S0ixLpss.cpp $(KEXT)/S0ixTpm.cpp $(KEXT)/S0ixSata.cpp $(KEXT)/S0ixArl.cpp $(KEXT)/S0ixTcss.cpp $(KEXT)/S0ixKbd.cpp $(KEXT)/S0ixPme.cpp
 SRCS_C     := $(KEXT)/kmod_info.c
 OBJS       := $(SRCS_CPP:$(KEXT)/%.cpp=$(OBJ)/%.o) $(SRCS_C:$(KEXT)/%.c=$(OBJ)/%.o)
 

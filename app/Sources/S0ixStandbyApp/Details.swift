@@ -29,7 +29,7 @@ enum DetailSections {
         Block(id: "Devices", keys: [
             "Wi-Fi driver", "Wi-Fi PCI PM", "Wi-Fi PCI power state", "HDA PCI PM", "HDA PCI power state",
             "ISH PCI PM", "ISH PCI power state", "SOL PCI PM", "SOL PCI power state", "LAN PCI PM",
-            "LAN PCI power state", "RTS522A PM", "D3 unbound devices", "D3 devices",
+            "LAN PCI power state", "RTS522A PM", "RTS524A PM", "RTS525A PM", "D3 unbound devices", "D3 devices",
             "PCI-PM L1.2 (sleep)", "PCI-PM L1.2 last sleep"], note: nil),
         Block(id: "GPU", keys: [
             "GPU", "GPU state after sleep", "GPU reset", "GPU reset count", "GPU retained count",

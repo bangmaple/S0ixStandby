@@ -1,6 +1,126 @@
 # Changelog
 
-## 0.10.11 (unreleased)
+## 0.10.22 (unreleased)
+
+- `Total residency us` is published as 0 from the start. It appeared only
+  after the first wake, so the app had no "before" value at the first sleep
+  after a boot and recorded no SLP_S0 for it.
+
+## 0.10.21 (2026-12-22)
+
+- `-s0ixpcidump` no longer reads PCI functions behind a PCIe link at the
+  sleep action (#14). On the ThinkPad E16 Gen 3 those reads were what held
+  the package at PC3 (`s0ixpcidumpmask=1`: PC3 99 %, SLP_S0 0.013 s, 3.07 W;
+  `=2`: PC10 80 %, SLP_S0 193 s, 1.39 W; without the flag PC10 99 %, 1.62 W).
+  Bus-0 functions are still read; the others appear in `PCIe link PM at
+  sleep` as "not read at sleep". `s0ixpcidumpmask` bit 8 (e.g. 15) reads
+  them as before.
+
+## 0.10.20 (2026-12-22)
+
+- s0ix-status: the property list now includes `PME status at wake`,
+  `SATA …` (link PM, Slumber, D3, DevSleep exit) and `TPM CRB`; they were
+  published but filtered out.
+- docs: L13 Yoga Gen 4 (RPL-U) reaches S0i3.0 (#9): `-s0ixd3
+  s0ixd3skip=a76d -s0ixishpm s0ixishdelay=240`, first sleep after the ISH is
+  ready: 3 of 3 clean, S0i3.0 231 s of 4 min, `PME status at wake` none.
+- docs: `PME status at wake` checked on the EliteBook 840 G8: "none of 17
+  bus-0 functions" after an RTC wake, as expected.
+
+## 0.10.19 (2026-12-22)
+
+- New read-only property `PME status at wake` (#9): which bus-0 PCI
+  functions have PME_Status (PMCSR bit 15) set first thing at the wake
+  action, sampled before any driver clears it, with PMCSR at sleep for
+  comparison. On Intel PCHs GPE 0x6d is the PME line shared by xHCI, xDCI,
+  HDA, ISH and others; macOS names the wake after the device whose `_PRW`
+  lists it ("XDCI"), so the name doesn't show the source. Bus 0 only.
+- `CMOS bytes reading 0x00`: each byte read three times into a table first
+  (majority), then listed as ranges, so concurrent CMOS access at boot no
+  longer splits the ranges.
+- docs: L13 Yoga Gen 4 (RPL-U): `-s0ixd3 s0ixd3skip=a76d,51fc` (#9);
+  BOOT-ARGS: `-s0ixishpm` keeps the ISH out of `-s0ixd3` by itself.
+
+## 0.10.18 (2026-12-22)
+
+- Sleep trace (s0ixtrace): the boot-time CMOS write check retries up to 3
+  times. One 840 G8 boot reported "write check FAILED (read 0x00)" although
+  the trace worked afterwards: the 0x72/0x73 pair has no lock shared with
+  AppleRTC or SMM. A retry that succeeds is reported as such. The
+  "CMOS bytes reading 0x00" scan reads each byte twice.
+
+## 0.10.17 (2026-12-22)
+
+- s0ix-suggest: no longer suggests -s0ixpcidump when it is already set; with
+  it set and PC10 low, suggests a sleep without it first (#14).
+- s0ix-suggest: a sleep under a minute (TSC) gets a "too short to compare"
+  hint instead of the PC10 hints (and no "PCH blocks" hint).
+- docs: `-s0ixpcidump` doesn't change the result on the EliteBook 840 G8
+  (Tiger Lake): PC10 99 %, SLP_S0 99.2 %, S0i3.0 230 s of a 4 min sleep.
+
+## 0.10.16 (2026-12-22)
+
+- `-s0ixsatadevslp` (experimental, #30): the G83/HS link stays in Slumber
+  through a 13 min sleep although aggressive DevSleep is armed (DITO 10 s).
+  After the Slumber step the port is asked for DevSleep by software
+  (PxCMD.ICC 8) when CAP2.SDS and PxDEVSLP.DSP are set; first thing at wake
+  it goes back to Active, waiting up to 500 ms for the link. New properties:
+  DevSleep result in `SATA Slumber`, `SATA DevSleep exit`. Implies
+  `-s0ixsataslumber`.
+- `-s0ixsatad3` (experimental, #30): AHCI controller in D3hot last at the
+  Deep Idle sleep action, D0 first thing at wake before any read; only when
+  PMCSR No_Soft_Reset is 1. macOS already turns the controller's decoding
+  off for the sleep but leaves it in D0 (SATA_D3 0). `SATA D3` property.
+- s0ix-suggest: Slumber at the halt suggests -s0ixsatadevslp, then
+  -s0ixsatad3.
+
+## 0.10.15 (2026-12-22)
+
+- `-s0ixpcidump` can change the result (#14): on the ThinkPad E16 Gen 3 the
+  package stayed at PC3 99 % with it and reached PC10 99 % with SLP_S0 at
+  239.5 s of a 4 min sleep without it (package 3.24 W vs 1.62 W). New
+  `s0ixpcidumpmask=N` selects which of its parts run around the sleep, to
+  find the one responsible: 1 config-space reads at the sleep action, 2 PMC
+  LTR at the halt, 4 SATA/AHCI reads (default 7). BOOT-ARGS warns about it.
+- docs: PR #33's hibernation fix confirmed on hardware (E16: `Last cycle
+  resumed from hibernation` Yes, substates absent, residency 0, total not
+  inflated). The E16 reaches PC10 and SLP_S0 on plain upstream.
+
+## 0.10.14 (2026-12-20)
+
+- `SATA link PM`, early-wake snapshot (#30): on the G83/HS the AHCI
+  controller reads D0 at the wake action but with its PCI Command register at
+  0 (memory decoding off), so the port registers couldn't be read. If BAR5
+  still holds the saved address, memory decoding is now turned on for these
+  reads only and the Command register put back exactly as it was, before any
+  driver runs. If BAR5 was reset too, nothing is read and the entry says the
+  config space was lost across the sleep. BAR5 is shown in the entry.
+
+## 0.10.13 (2026-12-20)
+
+- `-s0ixrtsxpm` covers the Realtek **RTS524A** (10ec:524a) and **RTS525A**
+  (10ec:525a) as well (PR #32 by amirrhamzh): the same `HAIMR` power-down as
+  Linux `rts52xa_force_power_down()`, with the 525A's registers in BAR1.
+  Dell Latitude 7420 (TGL-LP, RTS525A): SPB cleared at the halt, SLP_S0
+  99.91 % of a 5 min battery sleep, and 98.1 % with S0i3.0 97 % with
+  `-s0ixishpm` added. The RTS524A is included from the Linux code and not
+  hardware-tested. `AUTOLOAD_CFG1` now clears the full `CD_RESUME_EN_MASK`
+  (0xF0) as Linux does. Properties `RTS524A PM` / `RTS525A PM`. On merge: no
+  BAR fallback on the 525A.
+
+- docs: PLATFORMS row for the Dynabook G83/HS with NVMe (#24): SLP_S0 99.77 %
+  over a 12 h overnight battery sleep, with the boot-args and the owner's EFI.
+
+## 0.10.12 (2026-12-20)
+
+- `Last LPM substates` after a hibernation resume (PR #33 by YangZhou91): the
+  S0i2.0 / S0i3.0 counters also restart in S4, so the unsigned difference
+  wrapped to a huge value (e.g. 120,261 s of S0i2.0). On a cycle that resumed
+  from hibernation the property is now removed, so neither a wrong value nor
+  the previous sleep's is shown; a normal 32-bit wrap in Deep Idle is still
+  handled. HOW-IT-WORKS updated.
+
+## 0.10.11 (2026-12-19)
 
 - EC filter (`-s0ixecfilter`, PR #31 by lppsuixn, #24): pending EC queries
   are now read and replayed after wake also when the wake isn't an EC event
