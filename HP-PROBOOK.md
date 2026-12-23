@@ -1,11 +1,11 @@
-# S0ixStandby 0.10.61 (HP 10d): HP ProBook 4 G1i (Arrow Lake-H) branch
+# S0ixStandby 0.10.63 (HP): HP ProBook 4 G1i (Arrow Lake-H) branch
 
 Branch `hp-probook-4-g1i` of a fork of [labrouss/S0ixStandby](https://github.com/labrouss/S0ixStandby).
 Used on an HP ProBook 4 G1i (Core Ultra 7 255H, Arrow Lake-H) running macOS Tahoe with OpenCore.
 Full machine setup (config, SSDTs, notes): https://github.com/bangmaple/HP-PROBOOK-4-G1i-HACKINTOSH
 
-Base: upstream 0.10.11, commit `3c0864c` (upstream main on 2026-12-20). Earlier installed build 0.10.51 was based on upstream 0.10.5 (`10e6f15`). Upstream credit, license (BSD-3-Clause) and the upstream README are unchanged.
-The HP patches never touch `S0ixEcFilter.cpp`. This branch is the build that is installed (0.10.61).
+Base: upstream 0.10.22, commit `f474ca02`, merged in 0.10.62 (one squashed commit, not a git merge); 0.10.61 was on upstream 0.10.11 (`3c0864c`). Earlier installed build 0.10.51 was based on upstream 0.10.5 (`10e6f15`). Upstream credit, license (BSD-3-Clause) and the upstream README are unchanged.
+The HP patches never touch `S0ixEcFilter.cpp`. **0.10.62 is installed. The head of this branch, 0.10.63, is only staged.**
 
 ## What changed and why
 
@@ -18,6 +18,11 @@ The HP patches never touch `S0ixEcFilter.cpp`. This branch is the build that is 
 | `app/` | pmset log cached between power events, 5 min refresh with tolerance | `pmset -g log` costs about 3 s of CPU per read. `defaults ... legacyRefresh` = old behaviour. |
 
 No `mp_rendezvous` / `mp_cpus_call` and no new periodic kernel work. New MMIO is read-only except the opt-in TCSS path.
+
+## 0.10.62 and 0.10.63 (2026-12-23)
+
+- 0.10.62 (installed): upstream 0.10.22. No PCI config reads behind PCIe links at sleep (`s0ixpcidumpmask=15` restores them) and a "PME status at wake" record.
+- 0.10.63 (staged only, not tested on a real sleep): fix for Ethernet being dead after sleep. The `-s0ixl12` L1.2 change is undone at the end of the active action, before IOPCIFamily restores the bridge, instead of in the wake action. New ioreg value "PCI-PM L1.2 last wake".
 
 ## Boot-args used on the HP
 
@@ -33,9 +38,11 @@ make SDK=$PWD/MacKernelSDK
 shasum -a 256 build/Release/S0ixStandby.kext/Contents/MacOS/S0ixStandby
 ```
 
-The result is byte-identical to the installed binary (MacKernelSDK `3f75008`):
+Binaries (built from local trees with the same sources; 0.10.62 and 0.10.63 were not rebuilt from a clone):
 
 | Build | sha256 (Contents/MacOS/S0ixStandby) |
 |---|---|
-| 0.10.61 HP 10d (installed) | `290282517618acccc35b4345b6e748ae9035589124d58d4d1d276613a68563c8` |
+| 0.10.63 (staged only) | `3eee794ad13e7390047e0608016426043d0a6722c223e9731a375d7ae99c0174` |
+| 0.10.62 (installed) | `d762e56a0a899b78b9dbd8954c31ed29b797006968c27c22e5daff55c0f59b4f` |
+| 0.10.61 HP 10d (previous) | `290282517618acccc35b4345b6e748ae9035589124d58d4d1d276613a68563c8` |
 | 0.10.51 HP 10d (previous, upstream 0.10.5 base) | `68b47f9b9b9014558b5b57bf4ea5b38be31d3de77d01e0793622b182f1dbe0a6` |
